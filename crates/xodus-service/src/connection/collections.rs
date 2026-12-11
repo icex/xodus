@@ -9,6 +9,12 @@
 //! Authorization is the Store account's compact device ticket; the
 //! beneficiary is its Microsoft account ticket, the only identity type the
 //! endpoint accepts. Neither ticket is logged.
+//!
+//! A bundle bought as one product (Trailmakers' Supporter Pack holds Skin
+//! Pack and Skin Pack 2) appears in the collection only as the bundle, while
+//! a title asks about the products inside it. The bundle's own catalog SKUs
+//! list what it includes, so an owned bundle's included products count as
+//! owned too, as they do for the Store on Windows.
 use super::b2b_key::user_ticket;
 use crate::simple_context::SimpleContext;
 use serde_json::Value;
@@ -96,10 +102,47 @@ pub(super) async fn owned_durables(context: &SimpleContext) -> Result<HashSet<St
         owned.extend(active_durables(&page));
         continuation = page["continuationToken"].as_str().map(str::to_string);
         if continuation.is_none() {
+            add_bundle_contents(&mut owned).await;
             return Ok(owned);
         }
     }
     Err("collections paging did not end")
+}
+
+/// Store IDs a bundle includes, from the bundle's own catalog SKUs. Anything
+/// that is not a bundle includes nothing.
+pub(crate) fn bundled_products(entry: &Value) -> Vec<String> {
+    entry["DisplaySkuAvailabilities"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|availability| &availability["Sku"]["Properties"])
+        .filter(|properties| properties["IsBundle"].as_bool() == Some(true))
+        .filter_map(|properties| properties["BundledSkus"].as_array())
+        .flatten()
+        .filter_map(|bundled| bundled["BigId"].as_str())
+        .filter(|id| id.len() == 12 && id.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_ascii_uppercase)
+        .collect()
+}
+
+/// Add the products inside each owned bundle. When the catalog cannot be
+/// reached, the directly owned products still stand.
+async fn add_bundle_contents(owned: &mut HashSet<String>) {
+    let ids: Vec<String> = owned.iter().cloned().collect();
+    for chunk in ids.chunks(256) {
+        match super::catalog::relationships(chunk.to_vec()).await {
+            Ok(entries) => {
+                for entry in &entries {
+                    owned.extend(bundled_products(entry));
+                }
+            }
+            Err(cause) => {
+                tracing::warn!("could not read owned bundles from the Store catalog: {cause}");
+                return;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -122,6 +165,24 @@ mod tests {
             owned,
             HashSet::from(["9TESTADDON01".to_string(), "9TESTADDON02".to_string()])
         );
+    }
+
+    #[test]
+    fn a_bundle_includes_its_bundled_skus_and_nothing_else_does() {
+        let bundle = serde_json::json!({"ProductId": "9TESTBUNDLE1", "DisplaySkuAvailabilities": [
+            {"Sku": {"Properties": {"IsBundle": true, "BundledSkus": [
+                {"BigId": "9TESTADDON01"}, {"BigId": "9testaddon02"}, {"BigId": "bad id"}
+            ]}}}
+        ]});
+        assert_eq!(
+            bundled_products(&bundle),
+            vec!["9TESTADDON01", "9TESTADDON02"]
+        );
+        let not_a_bundle = serde_json::json!({"ProductId": "9TESTADDON03", "DisplaySkuAvailabilities": [
+            {"Sku": {"Properties": {"IsBundle": false, "BundledSkus": [{"BigId": "9TESTADDON04"}]}}}
+        ]});
+        assert!(bundled_products(&not_a_bundle).is_empty());
+        assert!(bundled_products(&serde_json::json!({"ProductId": "9TESTADDON05"})).is_empty());
     }
 
     #[test]
