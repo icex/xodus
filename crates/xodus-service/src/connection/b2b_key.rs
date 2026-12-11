@@ -35,10 +35,12 @@ type Error = &'static str;
 
 /// The Store account's Microsoft account ticket, in the `t=...&p=` form the
 /// Store services take.
-async fn user_ticket(context: &SimpleContext) -> Result<String, Error> {
+pub(super) async fn user_ticket(context: &SimpleContext) -> Result<String, Error> {
     let store = context.store_context();
     let tokens = store.tokens();
-    let user = tokens.get_user().map_err(|_| "Store account is signed out")?;
+    let user = tokens
+        .get_user()
+        .map_err(|_| "Store account is signed out")?;
     let Ok(Token::Legacy(legacy)) = tokens.get_user_sts_token() else {
         return Err("Store account credentials are unavailable");
     };

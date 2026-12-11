@@ -1,5 +1,6 @@
 mod b2b_key;
 mod catalog;
+mod collections;
 mod license;
 pub mod proto;
 pub mod router;

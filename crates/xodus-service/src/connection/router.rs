@@ -73,6 +73,11 @@ async fn route_context(
                         binding
                             .valid(product, &context.client, context.store_context().tokens())
                             .await
+                            || binding
+                                .owned_addon(product, super::catalog::relationships, || {
+                                    super::collections::owned_durables(&context)
+                                })
+                                .await
                     }
                     _ => false,
                 };

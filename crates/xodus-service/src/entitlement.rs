@@ -1,6 +1,6 @@
 //! A title-bound Store licence. No running-title or player ownership inference.
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xodus::tokens::TokenManager;
@@ -13,6 +13,9 @@ pub struct Entitlement {
     /// Products the Store catalog was asked about, and whether it ties each
     /// one to the bound product. Only answers the catalog gave are kept.
     family: tokio::sync::Mutex<HashMap<String, bool>>,
+    /// The Store account's active durables and when they were fetched, for
+    /// licence-only add-ons that have no package to license.
+    owned: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
 /// The relationships under which a product's own catalog entry names the game
@@ -84,6 +87,7 @@ impl Entitlement {
                     )?,
                     cached: Default::default(),
                     family: Default::default(),
+                    owned: Default::default(),
                 })))
             }
             _ => Err("invalid Store title binding".into()),
@@ -115,6 +119,7 @@ impl Entitlement {
                     content,
                     cached: Default::default(),
                     family: Default::default(),
+                    owned: Default::default(),
                     related: Default::default(),
                 }),
             );
@@ -129,6 +134,7 @@ impl Entitlement {
             content: "00000000-0000-0000-0000-000000000001".into(),
             cached: Default::default(),
             family: Default::default(),
+            owned: Default::default(),
             related: Default::default(),
         })
     }
@@ -231,6 +237,63 @@ impl Entitlement {
         Ok(admitted)
     }
 
+    /// Whether the Store account owns `product`, a licence-only add-on of the
+    /// bound title: an add-on with no package, so no content ID to license
+    /// and nothing [`Self::valid`] can check.
+    ///
+    /// Both conditions come from Microsoft, never from the title: the
+    /// product's own catalog entry must name the bound product as its parent
+    /// (the same rule as [`Self::admit_products`]), and the account's
+    /// collection must list it as an active durable. The title itself and
+    /// packaged add-ons are left to [`Self::valid`]. Any failure answers
+    /// "not owned". The collection is fetched at most once a minute, since a
+    /// title asks about each of its add-ons in turn.
+    pub async fn owned_addon<L, LookupFut, O, OwnedFut>(
+        &self,
+        product: &str,
+        lookup: L,
+        owned: O,
+    ) -> bool
+    where
+        L: FnOnce(Vec<String>) -> LookupFut,
+        LookupFut: std::future::Future<Output = Result<Vec<Value>, &'static str>>,
+        O: FnOnce() -> OwnedFut,
+        OwnedFut: std::future::Future<Output = Result<HashSet<String>, &'static str>>,
+    {
+        let product = product.to_ascii_uppercase();
+        if product.len() != 12
+            || !product.bytes().all(|b| b.is_ascii_alphanumeric())
+            || product.eq_ignore_ascii_case(&self.product)
+            || self.related.contains_key(&product)
+        {
+            return false;
+        }
+        if let Err(refusal) = self
+            .admit_products(std::slice::from_ref(&product), lookup)
+            .await
+        {
+            tracing::debug!("{refusal}");
+            return false;
+        }
+        let mut cache = self.owned.lock().await;
+        if !cache
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60))
+        {
+            match owned().await {
+                Ok(set) => *cache = Some((Instant::now(), set)),
+                Err(cause) => {
+                    tracing::warn!(product = %product, "Store collection check failed: {cause}");
+                    *cache = None;
+                    return false;
+                }
+            }
+        }
+        cache
+            .as_ref()
+            .is_some_and(|(_, set)| set.contains(&product))
+    }
+
     pub async fn valid(
         &self,
         product: &str,
@@ -305,6 +368,101 @@ fn uuid_valid(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn addon_entry(id: &str, parent: &str) -> Value {
+        serde_json::json!({
+            "ProductId": id,
+            "MarketProperties": [{"RelatedProducts": [
+                {"RelatedProductId": parent, "RelationshipType": "addOnParent"}
+            ]}]
+        })
+    }
+
+    /// Licence-only add-ons are owned exactly when Microsoft says both that
+    /// the add-on belongs to the bound title and that the account owns it.
+    #[tokio::test]
+    async fn licence_only_addons_need_catalog_family_and_an_active_collection_entry() {
+        let binding = Entitlement::fixture("9TESTPARENT0");
+        let catalog = |ids: Vec<String>| async move {
+            Ok::<_, &'static str>(
+                ids.iter()
+                    .map(|id| match id.as_str() {
+                        "9TESTADDON01" | "9TESTADDON02" => addon_entry(id, "9TESTPARENT0"),
+                        "9OTHERGAME01" => addon_entry(id, "9OTHERPARENT"),
+                        _ => serde_json::json!({"ProductId": id}),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let collection = || async {
+            Ok::<_, &'static str>(HashSet::from([
+                "9TESTADDON01".to_string(),
+                "9OTHERGAME01".to_string(),
+            ]))
+        };
+        assert!(
+            binding
+                .owned_addon("9TESTADDON01", catalog, collection)
+                .await,
+            "owned add-on of this title"
+        );
+        assert!(
+            binding
+                .owned_addon("9testaddon01", catalog, collection)
+                .await,
+            "case does not matter"
+        );
+        assert!(
+            !binding
+                .owned_addon("9TESTADDON02", catalog, collection)
+                .await,
+            "an add-on the account does not own"
+        );
+        assert!(
+            !binding
+                .owned_addon("9OTHERGAME01", catalog, collection)
+                .await,
+            "owned, but another title's add-on"
+        );
+        assert!(
+            !binding
+                .owned_addon("9TESTPARENT0", catalog, collection)
+                .await,
+            "the title is checked by its licence, not here"
+        );
+        assert!(
+            !binding.owned_addon("bad", catalog, collection).await,
+            "not a Store ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_failure_leaves_a_licence_only_addon_unowned() {
+        let binding = Entitlement::fixture("9TESTPARENT0");
+        let catalog = |ids: Vec<String>| async move {
+            Ok::<_, &'static str>(
+                ids.iter()
+                    .map(|id| addon_entry(id, "9TESTPARENT0"))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let no_catalog = |_: Vec<String>| async { Err::<Vec<Value>, _>("offline") };
+        let owns_it =
+            || async { Ok::<_, &'static str>(HashSet::from(["9TESTADDON01".to_string()])) };
+        let no_collection = || async { Err::<HashSet<String>, _>("refused") };
+        assert!(
+            !binding
+                .owned_addon("9TESTADDON01", no_catalog, owns_it)
+                .await
+        );
+        assert!(
+            !binding
+                .owned_addon("9TESTADDON01", catalog, no_collection)
+                .await
+        );
+        // A failed fetch is not remembered as an answer.
+        assert!(binding.owned_addon("9TESTADDON01", catalog, owns_it).await);
+    }
     #[tokio::test]
     async fn cached_grant_stays_bound_to_title_and_current_store_credentials() {
         let context = crate::simple_context::tests::context("owner-cache", "player-cache");
@@ -318,6 +476,7 @@ mod tests {
                 granted: Some(Instant::now()),
             })),
             family: Default::default(),
+            owned: Default::default(),
             related: Default::default(),
         };
         assert!(binding.valid("9TESTROLE0ID", &context.client, &owner).await);
@@ -376,6 +535,7 @@ mod tests {
                     granted: Some(now.checked_sub(granted_ago)?),
                 })),
                 family: Default::default(),
+                owned: Default::default(),
                 related: Default::default(),
             })
         };
