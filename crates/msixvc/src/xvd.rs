@@ -439,11 +439,11 @@ pub fn check_identity(header: &XvdHeader, identity: &PackageIdentity) -> Result<
         .filter(|c| !matches!(c, '-' | '{' | '}'))
         .flat_map(char::to_lowercase)
         .collect();
-    let pduid = header.pduid.simple().to_string();
-    if header.pduid.is_nil() || !version_id.trim_end().ends_with(&pduid) {
+    let pduid = header.package_version_id.simple().to_string();
+    if header.package_version_id.is_nil() || !version_id.trim_end().ends_with(&pduid) {
         return Err(mismatch(
             "pduid",
-            header.pduid.to_string(),
+            header.package_version_id.to_string(),
             &identity.version_id,
         ));
     }
@@ -1020,31 +1020,24 @@ impl XvdFile {
             XvdUserDataHeader::from_array(&buf)
         };
         if user_data_header.t == 0 {
-            let mut off = user_data_offset + user_data_header.length as u64;
+            let off = user_data_offset + user_data_header.length as u64;
             file.seek(SeekFrom::Start(off)).await?;
             let user_data_package_files_header = {
                 let mut buf = XvdUserDataPackageFilesHeader::buffer();
                 file.read_exact(&mut buf).await?;
                 XvdUserDataPackageFilesHeader::from_array(&buf)
             };
-            off += XvdUserDataPackageFilesHeader::SIZE as u64;
+
             let mut buf = XvdUserDataPackageFileEntry::buffer();
             for _ in 0..user_data_package_files_header.file_count {
-                file.seek(SeekFrom::Start(off)).await?;
                 file.read_exact(&mut buf).await?;
                 let user_data_package_file_entry = XvdUserDataPackageFileEntry::from_array(&buf);
-                off += XvdUserDataPackageFileEntry::SIZE as u64;
                 let o = user_data_package_file_entry.offset;
                 let s: u32 = user_data_package_file_entry.size;
                 let fullname = user_data_package_file_entry.file_path;
-                let end = fullname
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(fullname.len());
-                let pfull_name: String = String::from_utf16(&fullname[..end])?;
 
                 files.insert(
-                    pfull_name,
+                    fullname,
                     UserPackageFile {
                         offset: user_data_offset + XvdUserDataHeader::SIZE as u64 + o as u64,
                         length: s as u64,

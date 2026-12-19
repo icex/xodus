@@ -110,7 +110,7 @@ pub async fn do_sisu(
         device_token,
         None,
         Some("Silent".to_string()),
-        client_id.to_string(),
+        client_id,
         &[
             (
                 format!("scope={scope}&api-version=2.0&clientid={client_id}"),
@@ -149,11 +149,14 @@ pub async fn do_sisu(
         .next()
         .ok_or_else(|| std::io::Error::other("MSA returned no user token for SISU"))?;
     let token: Token = token.into();
-    let Token::Compact(user_token) = token else {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "error",
-        )));
+    let user_token = match token {
+        Token::Compact(t) => t,
+        Token::Legacy(_) => {
+            return Err(Box::new(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "error",
+            )));
+        }
     };
 
     let mut auth = XalAuthenticator::new(
@@ -258,7 +261,7 @@ pub async fn win32_identity_for(
         device_sts,
         None,
         Some("Silent".to_string()),
-        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string(),
+        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}",
         &[(
             "user.auth.xboxlive.com".to_owned(),
             Some(soap::PolicyReference::mbi_ssl()),

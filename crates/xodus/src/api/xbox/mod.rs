@@ -44,10 +44,10 @@ pub async fn try_run_with_signer(
         dev_token,
         None,
         Some("Silent".to_string()),
-        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string(),
+        "000000004424da1f",
         &[(
-            "user.auth.xboxlive.com".to_owned(),
-            Some(soap::PolicyReference::mbi_ssl()),
+            "scope=service::user.auth.xboxlive.com::mbi_ssl&api-version=2.0&clientid=000000004424da1f&ssoappgroup=none".to_owned(),
+            Some(soap::PolicyReference::token_broker()),
         )],
     )
     .await

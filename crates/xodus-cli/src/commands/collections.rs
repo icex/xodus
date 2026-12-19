@@ -251,7 +251,7 @@ async fn msa_user_ticket(
         dev_token,
         None,
         Some("Silent".to_string()),
-        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string(),
+        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}",
         &[(target.to_owned(), Some(soap::PolicyReference::mbi_ssl()))],
     )
     .await

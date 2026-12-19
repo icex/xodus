@@ -827,7 +827,7 @@ pub async fn parse_message(
                 device_token.clone(),
                 None,
                 Some("Silent".to_string()),
-                req.client_id.clone(),
+                &req.client_id,
                 &[
                     (
                         format!("scope={scope}&api-version=2.0&clientid={}", req.client_id),
