@@ -138,19 +138,28 @@ impl Entitlement {
         &self.product
     }
 
-    /// Refuse licence tokens for products that are not this title's own.
+    /// The products of a licence request this title may be signed for.
     ///
     /// The bound product always passes. Any other ID must be a Store product
     /// ID (twelve characters, or sixteen with a SKU) whose own catalog entry
     /// names the bound product under one of the family relationships. That
     /// covers a game's add-ons, consumables, DLC and editions, and nothing the
-    /// game merely lists, such as bundles. The
-    /// catalog is the only source for those relationships; when it cannot be
-    /// reached, or does not list a product, the request is refused rather
-    /// than signed on the title's word. The licensing request needs the
-    /// network as well, so an unreachable catalog costs nothing that would
-    /// have worked.
-    pub async fn admit_products<L, Fut>(&self, wanted: &[String], lookup: L) -> Result<(), String>
+    /// game merely lists, such as bundles. One product that belongs elsewhere
+    /// refuses the whole request.
+    ///
+    /// The catalog is the only source for those relationships, and nothing is
+    /// signed on the title's word. A product it does not list at all is left
+    /// out of the request, not a reason to refuse the rest: games ask for
+    /// products the Store has not published (Dungeons II does), and refusing
+    /// those kept the owner of the game itself from playing. If nothing else
+    /// is left, the request is refused. So is one made while the catalog
+    /// cannot be reached; the licensing request needs the network as well, so
+    /// that costs nothing that would have worked.
+    pub async fn admit_products<L, Fut>(
+        &self,
+        wanted: &[String],
+        lookup: L,
+    ) -> Result<Vec<String>, String>
     where
         L: FnOnce(Vec<String>) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<Value>, &'static str>>,
@@ -168,7 +177,7 @@ impl Entitlement {
             }
         }
         if products.is_empty() {
-            return Ok(());
+            return Ok(wanted.to_vec());
         }
         let mut family = self.family.lock().await;
         let unknown: Vec<_> = products
@@ -196,16 +205,30 @@ impl Entitlement {
         }
         let refused: Vec<_> = products
             .iter()
-            .filter(|id| family.get(*id) != Some(&true))
+            .filter(|id| family.get(*id) == Some(&false))
             .collect();
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
+        if !refused.is_empty() {
+            return Err(format!(
                 "refused a licence token for {refused:?}: the Store catalog does not list them as add-ons or editions of {}",
                 self.product
-            ))
+            ));
         }
+        let (admitted, unlisted): (Vec<_>, Vec<_>) = wanted.iter().cloned().partition(|id| {
+            let product = id[..12].to_ascii_uppercase();
+            product.eq_ignore_ascii_case(&self.product) || family.contains_key(&product)
+        });
+        if admitted.is_empty() {
+            return Err(format!(
+                "refused a licence token for {unlisted:?}: the Store catalog does not list them"
+            ));
+        }
+        if !unlisted.is_empty() {
+            tracing::warn!(
+                "left {unlisted:?} out of a licence token request for {}: the Store catalog does not list them",
+                self.product
+            );
+        }
+        Ok(admitted)
     }
 
     pub async fn valid(

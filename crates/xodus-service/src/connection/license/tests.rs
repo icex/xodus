@@ -415,7 +415,10 @@ async fn a_bound_service_refuses_licence_tokens_for_products_outside_the_title()
     let calls = Default::default();
     for products in [
         &["9TESTSTORE0I", "9OTHERGAME00"][..],
-        &["9TESTADDON00", "9NOTINCATALG"],
+        // An unlisted product does not excuse one that is another title's.
+        &["9TESTSTORE0I", "9NOTINCATALG", "9OTHERGAME00"],
+        // Nothing is left to ask for once the unlisted products are gone.
+        &["9NOTINCATALG"],
         &["9TESTSTORE0I", "../../escape"],
         &["9TESTSTORE0I", "9TESTADDON00X"],
         // Listed by the game, not naming it: a bundle and a storefront can
@@ -486,6 +489,30 @@ async fn a_bound_service_licenses_its_own_product_and_confirmed_add_ons_as_itsel
     let mut req = bound_request(&["9TESTADDON00"], "1805509784", "");
     scope(&context, &mut req, lookup(&calls)).await.unwrap();
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Minecraft Dungeons II asks for a product the public catalog does not list
+/// beside its own; that one is left out, and the rest is still licensed.
+#[tokio::test]
+async fn a_bound_service_leaves_unlisted_products_out_of_the_licence_request() {
+    let context = bound_context();
+    let calls = Default::default();
+    for (asked, signed) in [
+        (
+            &["9TESTSTORE0I", "9NOTINCATALG", "9TESTADDON00"][..],
+            &["9TESTSTORE0I", "9TESTADDON00"][..],
+        ),
+        (&["9notincatalg0010", "9teststore0i"], &["9teststore0i"]),
+    ] {
+        let mut req = bound_request(asked, "1805509784", "");
+        scope(&context, &mut req, lookup(&calls)).await.unwrap();
+        assert_eq!(req.product_ids.ids, signed, "{asked:?}");
+        let body: serde_json::Value = serde_json::from_slice(&body(&req).unwrap()).unwrap();
+        assert_eq!(
+            body["relatedProductIds"],
+            serde_json::to_string(signed).unwrap()
+        );
+    }
 }
 
 #[tokio::test]

@@ -149,10 +149,10 @@ where
 /// A service bound to one title signs licence requests for that title only:
 /// the Store account's token is not the running game's to spend on another
 /// product it happens to own. The parent must be the bound product, every
-/// product ID must be one the Store catalog ties to it (see
-/// `Entitlement::admit_products`), and the request is signed under the bound
-/// title's identity whatever TitleId and TitleClientId it carried. An unbound
-/// service changes nothing.
+/// product ID signed for must be one the Store catalog ties to it (see
+/// `Entitlement::admit_products`, which drops the ones it does not list), and
+/// the request is signed under the bound title's identity whatever TitleId and
+/// TitleClientId it carried. An unbound service changes nothing.
 async fn scope<L, Fut>(
     context: &SimpleContext,
     req: &mut LicenseTokenIpcRequest,
@@ -194,10 +194,13 @@ where
             "licence token request names a title, and this service has a product binding but no title",
         );
     }
-    if let Err(refusal) = bound.admit_products(&req.product_ids.ids, lookup).await {
-        tracing::warn!("{refusal}");
-        return Err("licence token request names products outside the bound title");
-    }
+    req.product_ids.ids = match bound.admit_products(&req.product_ids.ids, lookup).await {
+        Ok(admitted) => admitted,
+        Err(refusal) => {
+            tracing::warn!("{refusal}");
+            return Err("licence token request names products outside the bound title");
+        }
+    };
     if let Some(title) = &context.title {
         if req.title_id != title.title_id() || req.title_client_id != title.client_id() {
             tracing::info!(
