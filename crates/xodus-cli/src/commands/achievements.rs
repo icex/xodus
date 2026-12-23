@@ -12,8 +12,8 @@
 //!      {"id":"3","gamerscore":30,"secret":true,"unlocked":false}]}
 //!
 //! or the failure described in `social.rs`. A locked secret achievement has no
-//! name, description or icon: it says only that it exists. A locked one that
-//! is not secret has the description the title gives for locked ones.
+//! name, description, icon or progress: it says only that it exists. A locked
+//! one that is not secret has the description the title gives for locked ones.
 //! `progress` is there only when the service gives exactly one requirement
 //! with numbers in it. A title without achievements is `"total":0`, not an
 //! error.
@@ -33,14 +33,21 @@
 //! it, each achievement that turns from locked to unlocked is reported once,
 //! as a full entry, secret ones included since they are secret no longer.
 //! Start the watch before the game: an unlock from before the baseline was
-//! read is part of the baseline. `retrying` is followed by `resumed` once the
-//! service answers again, or first by `baseline` if that was still to come.
+//! read is part of the baseline. When told to stop it reads once more, so that
+//! an unlock from the end of the game is not lost, and that takes up to 5
+//! seconds: wait for `stopped` before killing it. There is no last read before
+//! the baseline, after a sign-out or while a `retrying` wait is running, and an
+//! unlock the service has not listed by then is not reported by any later run.
+//!
+//! `retrying` is followed by `resumed` once the service answers again, or first
+//! by `baseline` if that was still to come.
 //! `error` ends the run with status 1, and only `signed-out`,
-//! `sign-in-expired` and `forbidden` do that.
+//! `sign-in-expired`, `unauthorized` and `forbidden` do that.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::process::ExitCode;
+use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Utc};
 use serde_json::{Map, Value, json};
@@ -58,6 +65,8 @@ const PAGE: usize = 200;
 const MAX_PAGES: usize = 20;
 /// A long wait looks at the sign-in this often.
 const SIGN_IN_POLL: u64 = 60;
+/// How long the read after a requested stop may take, sign-in included.
+const LAST_READ: Duration = Duration::from_secs(5);
 
 /// One achievement as the service gives it, with what tells it from others.
 struct Achievement {
@@ -169,7 +178,8 @@ impl Achievement {
             let at = at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
             entry.insert("unlocked_at".into(), at.into());
         }
-        if let Some(progress) = self.progress().filter(|_| !unlocked) {
+        // Of a secret one even the size of the goal is a hint.
+        if let Some(progress) = self.progress().filter(|_| !unlocked && !secret) {
             entry.insert("progress".into(), progress);
         }
         entry.into()
@@ -346,6 +356,8 @@ pub struct Watch<P> {
     /// Seconds between reads.
     pub interval: u64,
     pub timing: Timing,
+    /// The limit of the read after a requested stop.
+    pub last_read: Duration,
     pub json: bool,
 }
 
@@ -364,7 +376,7 @@ impl<P: SessionProvider> Watch<P> {
             let asked = Utc::now();
             let fetched = tokio::select! {
                 fetched = fetch(&mut self.api, self.title_id) => fetched,
-                _ = &mut stop => return self.stopped(out),
+                _ = &mut stop => return self.finish(out, known, failures).await,
             };
             let after = match fetched {
                 Ok((found, _)) => {
@@ -383,20 +395,7 @@ impl<P: SessionProvider> Watch<P> {
                             );
                             known = Some(Known::baseline(&found, asked));
                         }
-                        Some(known) => {
-                            if failures > 0 {
-                                self.say(out, &json!({"event": "resumed"}));
-                            }
-                            for achievement in known.take_new(&found) {
-                                self.say(
-                                    out,
-                                    &json!({
-                                        "event": "unlocked",
-                                        "achievement": achievement.to_json(),
-                                    }),
-                                );
-                            }
-                        }
+                        Some(known) => self.report(out, known, &found, failures),
                     }
                     failures = 0;
                     self.interval
@@ -420,11 +419,43 @@ impl<P: SessionProvider> Watch<P> {
                 let step = left.min(SIGN_IN_POLL);
                 tokio::select! {
                     _ = tokio::time::sleep(self.timing.second * step as u32) => {}
-                    _ = &mut stop => return self.stopped(out),
+                    _ = &mut stop => {
+                        // The service asked for this wait, or needs it.
+                        let known = known.filter(|_| failures == 0);
+                        return self.finish(out, known, failures).await;
+                    }
                 }
                 left -= step;
             }
         }
+    }
+
+    /// What a read after the baseline has to say.
+    fn report(&self, out: &mut dyn Write, known: &mut Known, found: &[Achievement], failures: u32) {
+        if failures > 0 {
+            self.say(out, &json!({"event": "resumed"}));
+        }
+        for achievement in known.take_new(found) {
+            self.say(
+                out,
+                &json!({"event": "unlocked", "achievement": achievement.to_json()}),
+            );
+        }
+    }
+
+    /// A requested stop. With a baseline to compare to, one last read first:
+    /// the next run would take a last unlock for an old one.
+    async fn finish(&mut self, out: &mut dyn Write, known: Option<Known>, failures: u32) -> u8 {
+        if let Some(mut known) = known
+            && self.api.provider.signed_in()
+        {
+            match social::within(self.last_read, fetch(&mut self.api, self.title_id)).await {
+                Ok((found, _)) => self.report(out, &mut known, &found, failures),
+                Err(failure) => diag(COMMAND, &failure),
+            }
+        }
+        self.say(out, &json!({"event": "stopped"}));
+        0
     }
 
     fn say(&self, out: &mut dyn Write, event: &Value) {
@@ -454,11 +485,6 @@ impl<P: SessionProvider> Watch<P> {
             }
         };
         let _ = out.flush();
-    }
-
-    fn stopped(&self, out: &mut dyn Write) -> u8 {
-        self.say(out, &json!({"event": "stopped"}));
-        0
     }
 
     fn fatal(&self, out: &mut dyn Write, failure: &Failure) -> u8 {
@@ -503,6 +529,7 @@ pub async fn watch(
         title_id,
         interval,
         timing: Timing::default(),
+        last_read: LAST_READ,
         json,
     };
     ExitCode::from(watch.run(&mut std::io::stdout(), stop).await)

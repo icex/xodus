@@ -68,8 +68,7 @@ async fn the_list_has_progress_and_does_not_spoil_secrets() {
             {"id": "2", "name": "Name 2", "description": "Do 2",
              "icon": "https://pic.example/2", "gamerscore": 10, "secret": false,
              "unlocked": false, "progress": {"percent": 40, "current": "2", "target": "5"}},
-            {"id": "3", "gamerscore": 10, "secret": true, "unlocked": false,
-             "progress": {"percent": 40, "current": "2", "target": "5"}},
+            {"id": "3", "gamerscore": 10, "secret": true, "unlocked": false},
             {"id": "4", "name": "Name 4", "description": "Done 4",
              "icon": "https://pic.example/4", "gamerscore": 10, "secret": true,
              "unlocked": true, "unlocked_at": "2026-01-02T03:04:05Z"},
@@ -165,6 +164,7 @@ async fn drive(server: &Server, fake: Fake, reads: usize) -> (u8, Vec<Value>) {
         timing: Timing {
             second: Duration::from_millis(1),
         },
+        last_read: Duration::from_secs(10),
         json: true,
     };
     let stop = async {
@@ -271,8 +271,8 @@ async fn trouble_is_reported_waited_out_and_loses_no_unlock() {
 }
 
 #[tokio::test]
-async fn what_only_the_person_can_fix_ends_the_watch() {
-    for (reply, code) in [(status(403), "forbidden"), (status(401), "sign-in-expired")] {
+async fn what_asking_again_cannot_fix_ends_the_watch() {
+    for (reply, code) in [(status(403), "forbidden"), (status(401), "unauthorized")] {
         let server = script(vec![ok(page(vec![], None)), reply]).await;
         let (exit, events) = drive(&server, Fake::new(), usize::MAX).await;
         assert_eq!(exit, 1);
@@ -307,6 +307,141 @@ async fn a_stop_does_not_wait_for_a_stalled_answer() {
     assert!(started.elapsed() < Duration::from_secs(5));
 }
 
+/// Run a watch with real seconds and stop it as soon as it has written
+/// `until`, so while it waits for its next read.
+async fn stopped_after(server: &Server, interval: u64, until: &str) -> Vec<Value> {
+    #[derive(Clone, Default)]
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+    impl Shared {
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+    impl Write for Shared {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let written = Shared::default();
+    let watch = Watch {
+        api: api(&server.base, Fake::new()),
+        title_id: TITLE,
+        interval,
+        timing: Timing::default(),
+        last_read: Duration::from_secs(10),
+        json: true,
+    };
+    let stop = async {
+        while !written.text().contains(until) {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let run = watch.run(&mut written.clone(), stop).await;
+    assert_eq!(run, 0);
+    written
+        .text()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn an_unlock_at_the_end_of_the_game_is_reported_before_the_stop() {
+    let server = script(vec![
+        ok(page(vec![achieved("1"), locked("2")], None)),
+        ok(page(vec![achieved("1"), achieved("2")], None)),
+    ])
+    .await;
+    let events = stopped_after(&server, 3600, "baseline").await;
+    assert_eq!(unlocks(&events), ["2"]);
+    assert_eq!(events[2..], [json!({"event": "stopped"})]);
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stop_during_a_wait_the_service_asked_for_reads_no_more() {
+    let throttled = Reply::Status(429, vec![("Retry-After", "400".into())], String::new());
+    let replies = vec![
+        ok(page(vec![locked("1")], None)),
+        throttled,
+        ok(page(vec![achieved("1")], None)),
+    ];
+    let server = script(replies.clone()).await;
+    // Here the second read is the last one: it is refused and only noted.
+    let events = stopped_after(&server, 3600, "baseline").await;
+    assert_eq!(events[1..], [json!({"event": "stopped"})]);
+    assert_eq!(server.seen().len(), 2);
+
+    // Here it is an ordinary one, and the stop comes during the wait.
+    let server = script(replies).await;
+    let events = stopped_after(&server, 0, "retrying").await;
+    assert_eq!(events[1]["in"], 400);
+    assert_eq!(events[2..], [json!({"event": "stopped"})]);
+    assert_eq!(server.seen().len(), 2);
+}
+
+#[tokio::test]
+async fn a_stop_after_a_sign_out_reads_no_more() {
+    let fake = Fake::new();
+    let signed_out = fake.signed_out.clone();
+    let server = server(|_| ok(page(vec![locked("1")], None))).await;
+    let mut watch = Watch {
+        api: api(&server.base, fake),
+        title_id: TITLE,
+        interval: 60,
+        timing: Timing::default(),
+        last_read: LAST_READ,
+        json: true,
+    };
+    // The token from this read would still work.
+    let (found, _) = fetch(&mut watch.api, TITLE).await.unwrap();
+    let known = Known::baseline(&found, Utc::now());
+    signed_out.store(true, Ordering::SeqCst);
+    let mut out = Vec::new();
+    assert_eq!(watch.finish(&mut out, Some(known), 0).await, 0);
+    assert_eq!(out, b"{\"event\":\"stopped\"}\n");
+    assert_eq!(server.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_read_cut_off_by_the_stop_is_made_again_within_its_limit() {
+    let server = script(vec![
+        ok(page(vec![locked("1")], None)),
+        Reply::Stall,
+        ok(page(vec![achieved("1")], None)),
+    ])
+    .await;
+    let (code, events) = drive(&server, Fake::new(), 2).await;
+    assert_eq!(code, 0);
+    assert_eq!(unlocks(&events), ["1"]);
+
+    // And a service that stays silent does not hold up the stop.
+    let server = script(vec![ok(page(vec![locked("1")], None)), Reply::Stall]).await;
+    let watch = Watch {
+        api: api(&server.base, Fake::new()),
+        title_id: TITLE,
+        interval: 60,
+        timing: Timing {
+            second: Duration::from_millis(1),
+        },
+        last_read: Duration::from_millis(50),
+        json: true,
+    };
+    let stop = async {
+        while server.seen().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let started = std::time::Instant::now();
+    let mut out = Vec::new();
+    assert_eq!(watch.run(&mut out, stop).await, 0);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(out.ends_with(b"{\"event\":\"stopped\"}\n"));
+}
+
 #[tokio::test]
 async fn a_closed_pipe_does_not_panic_the_watch() {
     struct Closed(Arc<Mutex<usize>>);
@@ -326,6 +461,7 @@ async fn a_closed_pipe_does_not_panic_the_watch() {
         title_id: TITLE,
         interval: 60,
         timing: Timing::default(),
+        last_read: LAST_READ,
         json: true,
     };
     let code = watch

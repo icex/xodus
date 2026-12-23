@@ -98,8 +98,8 @@ async fn each_kind_of_failure_has_its_own_code() {
         (status(400), REFUSED, None, 1),
         (status(404), REFUSED, None, 1),
         (status(403), FORBIDDEN, None, 1),
-        // One new token, then it is the sign-in.
-        (status(401), SIGN_IN_EXPIRED, None, 2),
+        // One new token, and no advice to sign in again: that one was fresh.
+        (status(401), UNAUTHORIZED, None, 2),
         (status(500), UNAVAILABLE, None, 1),
         (
             Reply::Status(503, after("9"), String::new()),
@@ -273,6 +273,69 @@ async fn a_failed_sign_in_step_says_what_kind_it_was() {
     assert_eq!(
         (throttled.code, throttled.retry_after),
         (THROTTLED, Some(THROTTLE_FALLBACK))
+    );
+}
+
+#[test]
+fn an_account_service_outage_is_not_a_failed_sign_in() {
+    let outcome = |status, retry_after: Option<&str>| {
+        let failure = Failure::from(UserAuthError::Exchange(RSTError::Status {
+            status,
+            retry_after: retry_after.map(str::to_string),
+        }));
+        (failure.code, failure.retry_after)
+    };
+    assert_eq!(outcome(429, Some("40")), (THROTTLED, Some(40)));
+    assert_eq!(outcome(429, None), (THROTTLED, Some(THROTTLE_FALLBACK)));
+    assert_eq!(outcome(503, Some("9")), (UNAVAILABLE, Some(9)));
+    assert_eq!(outcome(500, None), (UNAVAILABLE, None));
+    assert_eq!(outcome(400, None), (SIGN_IN_FAILED, None));
+}
+
+/// Sign in with these faults in turn, then well. The result, the attempts and
+/// the renewals.
+async fn renewing(
+    faults: &[Option<u32>],
+    renewed: Result<(), String>,
+) -> (Result<(), &'static str>, usize, usize) {
+    let (attempts, renewals) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let result = with_device_renewal(
+        || async {
+            match faults.get(attempts.fetch_add(1, Ordering::SeqCst)) {
+                Some(status) => Err(UserAuthError::Fault { status: *status }),
+                None => Ok(()),
+            }
+        },
+        || async {
+            renewals.fetch_add(1, Ordering::SeqCst);
+            renewed
+        },
+    )
+    .await;
+    (
+        result.map_err(|failure| failure.code),
+        attempts.into_inner(),
+        renewals.into_inner(),
+    )
+}
+
+#[tokio::test]
+async fn a_rejected_device_is_renewed_once_and_only_then() {
+    let rejected = Some(DEVICE_REJECTED);
+    assert_eq!(renewing(&[], Ok(())).await, (Ok(()), 1, 0));
+    assert_eq!(renewing(&[rejected], Ok(())).await, (Ok(()), 2, 1));
+    assert_eq!(
+        renewing(&[rejected; 5], Ok(())).await,
+        (Err(SIGN_IN_FAILED), 2, 1)
+    );
+    assert_eq!(
+        renewing(&[rejected], Err("fixture".into())).await,
+        (Err(SIGN_IN_FAILED), 1, 1)
+    );
+    // A rejected user is not a matter of the device.
+    assert_eq!(
+        renewing(&[Some(0x80048821)], Ok(())).await,
+        (Err(SIGN_IN_EXPIRED), 1, 0)
     );
 }
 

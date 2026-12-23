@@ -80,7 +80,7 @@ async fn the_list_joins_people_presence_and_profiles() {
     assert_eq!(
         list,
         json!({"schema": 1, "command": "friends", "status": "ok",
-            "total": 5, "online": 2, "truncated": false, "friends": [
+            "total": 5, "online": 2, "truncated": false, "refresh_after": 30, "friends": [
             {"gamertag": "Tester 00002", "picture": picture, "favorite": true,
              "follows_you": true, "state": "Away"},
             {"gamertag": "Tester 00001", "picture": picture, "favorite": false,
@@ -143,6 +143,26 @@ async fn short_pages_are_followed_to_the_end() {
 }
 
 #[tokio::test]
+async fn many_short_pages_ask_for_a_longer_wait_too() {
+    let server = service(100, 10, ok(json!([]))).await;
+    let list = read(&mut api(&server.base, Fake::new())).await.unwrap();
+    assert_eq!(list["total"], 100);
+    // One profile request, but ten for the list itself.
+    assert_eq!(list["refresh_after"], 100);
+}
+
+#[test]
+fn reading_at_the_advised_pace_stays_within_the_limit() {
+    for requests in 1..=MAX_PAGES {
+        let reads = LIMIT_PERIOD.div_ceil(refresh_after(requests));
+        assert!(
+            reads * requests as u64 <= LIMIT_REQUESTS,
+            "{requests} requests"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_huge_list_is_cut_and_says_so() {
     let server = service(1500, 1000, ok(json!([]))).await;
     let list = read(&mut api(&server.base, Fake::new())).await.unwrap();
@@ -150,6 +170,8 @@ async fn a_huge_list_is_cut_and_says_so() {
     assert_eq!(list["truncated"], true);
     // Within the documented burst limit of every service.
     assert!(server.seen().len() <= 12);
+    // Ten profile requests, of the 30 allowed in 300 seconds.
+    assert_eq!(list["refresh_after"], 100);
 }
 
 #[tokio::test]

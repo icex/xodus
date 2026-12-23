@@ -3,7 +3,7 @@
 //! With `--json`, one object:
 //!
 //!   {"schema":1,"command":"friends","status":"ok","total":2,"online":1,"truncated":false,
-//!    "friends":[
+//!    "refresh_after":30,"friends":[
 //!      {"gamertag":"...","picture":"https://...","favorite":true,"follows_you":true,
 //!       "state":"Online","playing":[{"title_id":"...","name":"...","device":"...",
 //!       "rich_presence":"..."}]},
@@ -21,6 +21,10 @@
 //! `playing` is every title active in the foreground. The service does not
 //! mark which titles are games, so the Xbox app shows up there as well.
 //!
+//! `refresh_after` is how many seconds to wait before running this again. The
+//! services count requests over five minutes, refused ones too, and a long
+//! list takes several, so the wait grows with the list.
+//!
 //! Three documented services answer this together: the people list, a batch of
 //! presence, and a batch of profiles for names and pictures. XUIDs join them
 //! and are dropped before anything is written.
@@ -36,11 +40,26 @@ use super::social::{
     is_xuid, picture, text,
 };
 
-/// The people read. The profile service allows 10 requests in 15 seconds and
-/// presence takes at most 1100 people at once, so this many always fits.
+/// The people read. Presence takes at most 1100 people at once, and the
+/// profile service allows 10 requests in 15 seconds, so one read of this many
+/// fits. Reading again soon does not: see [`refresh_after`].
 const MAX_PEOPLE: usize = 1000;
 const MAX_PAGES: usize = 10;
 const PROFILE_BATCH: usize = 100;
+
+/// What the people and the profile service each allow one user in
+/// [`LIMIT_PERIOD`] seconds. Presence allows more and gets one request.
+const LIMIT_REQUESTS: u64 = 30;
+const LIMIT_PERIOD: u64 = 300;
+/// Even a short list is not worth asking for more often.
+const REFRESH_MIN: u64 = 30;
+
+/// Seconds between reads that send up to `requests` to one service each and
+/// stay within its limit.
+fn refresh_after(requests: usize) -> u64 {
+    let reads = (LIMIT_REQUESTS / (requests as u64).max(1)).max(1);
+    LIMIT_PERIOD.div_ceil(reads).max(REFRESH_MIN)
+}
 
 struct Person {
     xuid: String,
@@ -48,12 +67,15 @@ struct Person {
     follows_you: Option<bool>,
 }
 
-/// The whole people list, or its first [`MAX_PEOPLE`] and `true`.
-async fn people<P: SessionProvider>(api: &mut Api<P>) -> Result<(Vec<Person>, bool), Failure> {
+/// The whole people list, or its first [`MAX_PEOPLE`] and `true`. The number
+/// is how many requests it took.
+async fn people<P: SessionProvider>(
+    api: &mut Api<P>,
+) -> Result<(Vec<Person>, bool, usize), Failure> {
     let mut found = Vec::new();
     let mut seen = HashSet::new();
     let mut start = 0;
-    for _ in 0..MAX_PAGES {
+    for requests in 1..=MAX_PAGES {
         let answer = api
             .call(&Request {
                 what: "people",
@@ -87,17 +109,18 @@ async fn people<P: SessionProvider>(api: &mut Api<P>) -> Result<(Vec<Person>, bo
         if found.len() >= MAX_PEOPLE {
             let more = found.len() > MAX_PEOPLE || total.is_none_or(|total| start < total);
             found.truncate(MAX_PEOPLE);
-            return Ok((found, more));
+            return Ok((found, more, requests));
         }
         if page.is_empty() || total.is_some_and(|total| start >= total) {
-            return Ok((found, total.is_some_and(|total| start < total)));
+            let more = total.is_some_and(|total| start < total);
+            return Ok((found, more, requests));
         }
         if found.len() == before {
             // The same page again: going on would only repeat it.
-            return Ok((found, true));
+            return Ok((found, true, requests));
         }
     }
-    Ok((found, true))
+    Ok((found, true, MAX_PAGES))
 }
 
 /// Presence records by XUID. People the service leaves out are not in it.
@@ -242,7 +265,8 @@ fn is_online(friend: &Value) -> bool {
 }
 
 pub async fn read<P: SessionProvider>(api: &mut Api<P>) -> Result<Value, Failure> {
-    let (people, truncated) = people(api).await?;
+    let (people, truncated, pages) = people(api).await?;
+    let requests = pages.max(people.len().div_ceil(PROFILE_BATCH));
     let mut friends = Vec::new();
     if !people.is_empty() {
         let presence = presence(api, &people).await?;
@@ -267,6 +291,7 @@ pub async fn read<P: SessionProvider>(api: &mut Api<P>) -> Result<Value, Failure
         "total": friends.len(),
         "online": friends.iter().filter(|f| is_online(f)).count(),
         "truncated": truncated,
+        "refresh_after": refresh_after(requests),
         "friends": friends,
     }))
 }

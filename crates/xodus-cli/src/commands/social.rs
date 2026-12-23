@@ -12,9 +12,13 @@
 //! and its exit status is 1. The codes:
 //!
 //!   signed-out       no signed-in account for this Player
-//!   sign-in-expired  the account has to sign in again
+//!   sign-in-expired  the stored sign-in was rejected: the account has to sign
+//!                    in again
 //!   sign-in-failed   no Xbox token could be made, for a reason that does not
 //!                    say the sign-in is bad; also a locked credential store
+//!   unauthorized     the service refused a token made a moment earlier (a
+//!                    second 401). The sign-in itself works, so signing in
+//!                    again does not help
 //!   forbidden        the account may not do this (child account, no Xbox
 //!                    profile, a 403 from the service)
 //!   network          no connection: offline, DNS, TLS or a dropped answer
@@ -43,13 +47,16 @@ use xodus::api::xbox::UserAuthError;
 use xodus::models::secrets::Token;
 use xodus::tokens::{TokenManager, store::TokenStoreError};
 
-use super::presence::{PRESENCE_URL, XBOXLIVE_RELYING_PARTY, correlation_vector, scrub};
+use super::presence::{
+    PRESENCE_URL, XBOXLIVE_RELYING_PARTY, correlation_vector, retry_after_value, scrub,
+};
 
 pub const SCHEMA: u32 = 1;
 
 pub const SIGNED_OUT: &str = "signed-out";
 pub const SIGN_IN_EXPIRED: &str = "sign-in-expired";
 pub const SIGN_IN_FAILED: &str = "sign-in-failed";
+pub const UNAUTHORIZED: &str = "unauthorized";
 pub const FORBIDDEN: &str = "forbidden";
 pub const NETWORK: &str = "network";
 pub const TIMEOUT: &str = "timeout";
@@ -84,9 +91,12 @@ impl Failure {
         }
     }
 
-    /// Nothing but the person can fix these, so a watch ends on them.
+    /// Asking again by itself cannot fix these, so a watch ends on them.
     pub fn is_final(&self) -> bool {
-        matches!(self.code, SIGNED_OUT | SIGN_IN_EXPIRED | FORBIDDEN)
+        matches!(
+            self.code,
+            SIGNED_OUT | SIGN_IN_EXPIRED | UNAUTHORIZED | FORBIDDEN
+        )
     }
 
     fn transport(what: &str, error: reqwest::Error) -> Self {
@@ -106,13 +116,25 @@ impl Failure {
         let Some(status) = error.status() else {
             return Self::transport(what, error);
         };
-        let detail = format!("{what}: HTTP {}", status.as_u16());
-        match status.as_u16() {
+        Self::sign_in_status(what, status.as_u16(), None, client_error)
+    }
+
+    fn sign_in_status(
+        what: &str,
+        status: u16,
+        retry_after: Option<u64>,
+        client_error: &'static str,
+    ) -> Self {
+        let detail = format!("{what}: HTTP {status}");
+        match status {
             429 => Self {
-                retry_after: Some(THROTTLE_FALLBACK),
+                retry_after: Some(retry_after.unwrap_or(THROTTLE_FALLBACK)),
                 ..Self::new(THROTTLED, detail)
             },
-            500..=599 => Self::new(UNAVAILABLE, detail),
+            500..=599 => Self {
+                retry_after,
+                ..Self::new(UNAVAILABLE, detail)
+            },
             401 | 403 => Self::new(client_error, detail),
             _ => Self::new(SIGN_IN_FAILED, detail),
         }
@@ -125,6 +147,15 @@ impl From<UserAuthError> for Failure {
             UserAuthError::Exchange(RSTError::Request(e)) => {
                 Self::sign_in_step("the Microsoft account service", e, SIGN_IN_FAILED)
             }
+            UserAuthError::Exchange(RSTError::Status {
+                status,
+                retry_after,
+            }) => Self::sign_in_status(
+                "the Microsoft account service",
+                status,
+                retry_after.as_deref().and_then(retry_after_value),
+                SIGN_IN_FAILED,
+            ),
             UserAuthError::Fault {
                 status: Some(DEVICE_REJECTED),
             } => Self::new(SIGN_IN_FAILED, "Microsoft rejected the device credential"),
@@ -227,6 +258,31 @@ pub trait SessionProvider: Send {
     fn signed_in(&mut self) -> bool;
 }
 
+/// Sign in, and if Microsoft rejects the shared device token, renew that and
+/// try once more. It can be rejected before its recorded expiry, and nothing
+/// else on this path would renew it.
+async fn with_device_renewal<T, A, AF, R, RF>(authenticate: A, renew: R) -> Result<T, Failure>
+where
+    A: Fn() -> AF,
+    AF: Future<Output = Result<T, UserAuthError>>,
+    R: FnOnce() -> RF,
+    RF: Future<Output = Result<(), String>>,
+{
+    match authenticate().await {
+        Err(UserAuthError::Fault {
+            status: Some(DEVICE_REJECTED),
+        }) => {}
+        result => return Ok(result?),
+    }
+    renew().await.map_err(|error| {
+        Failure::new(
+            SIGN_IN_FAILED,
+            format!("the device credential could not be renewed: {error}"),
+        )
+    })?;
+    Ok(authenticate().await?)
+}
+
 /// The Player's own user token, minted the way `presence get` does it.
 pub struct PlayerSession<'a> {
     client: reqwest::Client,
@@ -254,15 +310,22 @@ impl SessionProvider for PlayerSession<'_> {
         xodus::tokens::device::ensure_device_credentials(&self.client, self.tokens)
             .await
             .map_err(|error| Failure::new(SIGN_IN_FAILED, error))?;
-        let Ok(Token::Legacy(device)) = self.tokens.get_device_sts_token() else {
-            return Err(Failure::new(SIGN_IN_FAILED, "no usable device token"));
-        };
-        let xsts = xodus::api::xbox::authenticate_user(
-            &self.client,
-            device,
-            user,
-            XBOXLIVE_RELYING_PARTY,
-            None,
+        let (client, tokens) = (&self.client, self.tokens);
+        let xsts = with_device_renewal(
+            || async {
+                let Ok(Token::Legacy(device)) = tokens.get_device_sts_token() else {
+                    return Err(UserAuthError::UnexpectedMsa("no usable device token"));
+                };
+                xodus::api::xbox::authenticate_user(
+                    client,
+                    device,
+                    user.clone(),
+                    XBOXLIVE_RELYING_PARTY,
+                    None,
+                )
+                .await
+            },
+            || xodus::tokens::device::refresh_device_credentials(client, tokens),
         )
         .await?;
         let xuid = xsts
@@ -395,7 +458,7 @@ impl<P: SessionProvider> Api<P> {
                 continue;
             }
             let code = match number {
-                401 => SIGN_IN_EXPIRED,
+                401 => UNAUTHORIZED,
                 403 => FORBIDDEN,
                 408 => TIMEOUT,
                 429 => THROTTLED,

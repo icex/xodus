@@ -430,7 +430,12 @@ pub fn heartbeat_after(headers: &reqwest::header::HeaderMap) -> u64 {
 
 /// `Retry-After` in seconds, from either form the header takes.
 pub fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<u64> {
-    let value = headers.get("retry-after")?.to_str().ok()?.trim();
+    retry_after_value(headers.get("retry-after")?.to_str().ok()?)
+}
+
+/// [`retry_after`], for the header's text alone.
+pub fn retry_after_value(value: &str) -> Option<u64> {
+    let value = value.trim();
     let seconds = match value.parse::<u64>() {
         Ok(seconds) => seconds,
         Err(_) => {
