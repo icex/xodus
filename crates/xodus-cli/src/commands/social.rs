@@ -1,0 +1,542 @@
+//! What `friends` and `achievements` share: the signed-in Player's token, one
+//! way of calling an Xbox service, and one set of outcomes.
+//!
+//! Both commands only read. They use a plain user token, as `presence get`
+//! does, for the Player `--profile` selects.
+//!
+//! With `--json`, a command that ends writes one JSON object. A good one has
+//! `"status":"ok"`. A failed one is
+//!
+//!   {"schema":1,"command":"<which>","status":"error","code":"<code>","retry_after":N}
+//!
+//! and its exit status is 1. The codes:
+//!
+//!   signed-out       no signed-in account for this Player
+//!   sign-in-expired  the account has to sign in again
+//!   sign-in-failed   no Xbox token could be made, for a reason that does not
+//!                    say the sign-in is bad; also a locked credential store
+//!   forbidden        the account may not do this (child account, no Xbox
+//!                    profile, a 403 from the service)
+//!   network          no connection: offline, DNS, TLS or a dropped answer
+//!   timeout          a connection, but no answer in time
+//!   throttled        429; wait `retry_after` seconds before asking again
+//!   unavailable      the service failed (5xx); `retry_after` when it says
+//!   refused          any other status: the request itself was not accepted
+//!   bad-response     an answer that is not what the documentation describes
+//!
+//! `retry_after` is always there for `throttled`. A one-shot command never
+//! waits and asks again by itself; that is up to the caller.
+//!
+//! The order of the keys in an object is not part of any of this.
+//!
+//! No token and no XUID is ever written, on stdout or on stderr. Errors from
+//! the HTTP client lose their URL first, because one route has the XUID in it.
+
+use std::process::ExitCode;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use reqwest::StatusCode;
+use serde_json::{Value, json};
+use xodus::api::live::RSTError;
+use xodus::api::xbox::UserAuthError;
+use xodus::models::secrets::Token;
+use xodus::tokens::{TokenManager, store::TokenStoreError};
+
+use super::presence::{PRESENCE_URL, XBOXLIVE_RELYING_PARTY, correlation_vector, scrub};
+
+pub const SCHEMA: u32 = 1;
+
+pub const SIGNED_OUT: &str = "signed-out";
+pub const SIGN_IN_EXPIRED: &str = "sign-in-expired";
+pub const SIGN_IN_FAILED: &str = "sign-in-failed";
+pub const FORBIDDEN: &str = "forbidden";
+pub const NETWORK: &str = "network";
+pub const TIMEOUT: &str = "timeout";
+pub const THROTTLED: &str = "throttled";
+pub const UNAVAILABLE: &str = "unavailable";
+pub const REFUSED: &str = "refused";
+pub const BAD_RESPONSE: &str = "bad-response";
+
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// A one-shot command, sign-in and every page included, ends within this.
+pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// The long period of the services' rate limits, for a 429 that names none.
+const THROTTLE_FALLBACK: u64 = 300;
+/// What MSA answers when it is the device, not the user, that it rejects.
+const DEVICE_REJECTED: u32 = 0x800488e5;
+
+/// Why a command could not finish. `detail` is for stderr only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Failure {
+    pub code: &'static str,
+    pub retry_after: Option<u64>,
+    pub detail: String,
+}
+
+impl Failure {
+    pub fn new(code: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            code,
+            retry_after: None,
+            detail: detail.into(),
+        }
+    }
+
+    /// Nothing but the person can fix these, so a watch ends on them.
+    pub fn is_final(&self) -> bool {
+        matches!(self.code, SIGNED_OUT | SIGN_IN_EXPIRED | FORBIDDEN)
+    }
+
+    fn transport(what: &str, error: reqwest::Error) -> Self {
+        let code = if error.is_timeout() {
+            TIMEOUT
+        } else if error.is_decode() {
+            BAD_RESPONSE
+        } else {
+            NETWORK
+        };
+        Self::new(code, format!("{what}: {}", error.without_url()))
+    }
+
+    /// A failed step of the sign-in chain. `client_error` is what a 4xx means
+    /// at that step.
+    fn sign_in_step(what: &str, error: reqwest::Error, client_error: &'static str) -> Self {
+        let Some(status) = error.status() else {
+            return Self::transport(what, error);
+        };
+        let detail = format!("{what}: HTTP {}", status.as_u16());
+        match status.as_u16() {
+            429 => Self {
+                retry_after: Some(THROTTLE_FALLBACK),
+                ..Self::new(THROTTLED, detail)
+            },
+            500..=599 => Self::new(UNAVAILABLE, detail),
+            401 | 403 => Self::new(client_error, detail),
+            _ => Self::new(SIGN_IN_FAILED, detail),
+        }
+    }
+}
+
+impl From<UserAuthError> for Failure {
+    fn from(error: UserAuthError) -> Self {
+        match error {
+            UserAuthError::Exchange(RSTError::Request(e)) => {
+                Self::sign_in_step("the Microsoft account service", e, SIGN_IN_FAILED)
+            }
+            UserAuthError::Fault {
+                status: Some(DEVICE_REJECTED),
+            } => Self::new(SIGN_IN_FAILED, "Microsoft rejected the device credential"),
+            UserAuthError::Fault { status } => Self::new(
+                SIGN_IN_EXPIRED,
+                match status {
+                    Some(status) => format!("Microsoft rejected the sign-in ({status:#010x})"),
+                    None => "Microsoft rejected the sign-in".to_string(),
+                },
+            ),
+            UserAuthError::User(e) => {
+                Self::sign_in_step("Xbox user authentication", e, SIGN_IN_EXPIRED)
+            }
+            // The user token was accepted a moment ago, so this is about the
+            // account: no Xbox profile, a child account, a missing consent.
+            UserAuthError::Xsts { error, .. } => {
+                Self::sign_in_step("Xbox authorization", error, FORBIDDEN)
+            }
+            error @ (UserAuthError::Exchange(_) | UserAuthError::UnexpectedMsa(_)) => {
+                Self::new(SIGN_IN_FAILED, error.to_string())
+            }
+        }
+    }
+}
+
+/// How a command reports, known before it starts.
+#[derive(Debug, Clone, Copy)]
+pub struct Shape {
+    command: &'static str,
+    json: bool,
+    /// One JSON object per line with an `event`, instead of one document.
+    events: bool,
+}
+
+impl Shape {
+    pub fn document(command: &'static str, json: bool) -> Self {
+        Self {
+            command,
+            json,
+            events: false,
+        }
+    }
+
+    pub fn events(command: &'static str, json: bool) -> Self {
+        Self {
+            command,
+            json,
+            events: true,
+        }
+    }
+
+    pub fn failure_json(&self, failure: &Failure) -> Value {
+        if self.events {
+            return json!({"schema": SCHEMA, "event": "error", "fatal": true, "code": failure.code});
+        }
+        let mut value = json!({
+            "schema": SCHEMA,
+            "command": self.command,
+            "status": "error",
+            "code": failure.code,
+        });
+        if let Some(seconds) = failure.retry_after {
+            value["retry_after"] = seconds.into();
+        }
+        value
+    }
+
+    pub fn fail(&self, failure: &Failure) -> ExitCode {
+        diag(self.command, failure);
+        if self.json {
+            println!("{}", self.failure_json(failure));
+        }
+        ExitCode::FAILURE
+    }
+
+    /// The sign-in cannot even be looked up.
+    pub fn no_sign_in(&self, detail: &str) -> ExitCode {
+        self.fail(&Failure::new(SIGN_IN_FAILED, detail))
+    }
+}
+
+pub fn diag(command: &str, failure: &Failure) {
+    eprintln!("{command}: {}: {}", failure.code, scrub(&failure.detail));
+}
+
+/// What one Player's calls authenticate with. No Debug: both fields are
+/// secret here.
+pub struct Session {
+    /// `XBL3.0 x=<uhs>;<token>`.
+    pub authorization: String,
+    pub xuid: String,
+}
+
+/// Where sessions come from. Tests hand out fixed ones.
+#[async_trait]
+pub trait SessionProvider: Send {
+    async fn mint(&mut self) -> Result<Session, Failure>;
+    /// False only when the sign-in is gone. A store that cannot be read right
+    /// now does not end a watch.
+    fn signed_in(&mut self) -> bool;
+}
+
+/// The Player's own user token, minted the way `presence get` does it.
+pub struct PlayerSession<'a> {
+    client: reqwest::Client,
+    tokens: &'a TokenManager,
+}
+
+#[async_trait]
+impl SessionProvider for PlayerSession<'_> {
+    async fn mint(&mut self) -> Result<Session, Failure> {
+        // The user first: with nobody signed in there is nothing to ask the
+        // network, and no device to register.
+        let user = match self.tokens.get_user_sts_token() {
+            Ok(Token::Legacy(user)) => user,
+            Ok(_) => return Err(Failure::new(SIGN_IN_FAILED, "unsupported user token form")),
+            Err(TokenStoreError::NotFound) => {
+                return Err(Failure::new(SIGNED_OUT, "no account is signed in"));
+            }
+            Err(error) => {
+                return Err(Failure::new(
+                    SIGN_IN_FAILED,
+                    format!("could not read the sign-in: {error}"),
+                ));
+            }
+        };
+        xodus::tokens::device::ensure_device_credentials(&self.client, self.tokens)
+            .await
+            .map_err(|error| Failure::new(SIGN_IN_FAILED, error))?;
+        let Ok(Token::Legacy(device)) = self.tokens.get_device_sts_token() else {
+            return Err(Failure::new(SIGN_IN_FAILED, "no usable device token"));
+        };
+        let xsts = xodus::api::xbox::authenticate_user(
+            &self.client,
+            device,
+            user,
+            XBOXLIVE_RELYING_PARTY,
+            None,
+        )
+        .await?;
+        let xuid = xsts
+            .xuid()
+            .filter(|xuid| is_xuid(xuid))
+            .ok_or_else(|| Failure::new(SIGN_IN_FAILED, "the token carries no user ID"))?
+            .to_string();
+        if xsts.user_hash().is_none() {
+            return Err(Failure::new(
+                SIGN_IN_FAILED,
+                "the token carries no user hash",
+            ));
+        }
+        Ok(Session {
+            authorization: xodus::api::xbox::get_xsts_auth_header(xsts),
+            xuid,
+        })
+    }
+
+    fn signed_in(&mut self) -> bool {
+        !matches!(
+            self.tokens.get_user_sts_token(),
+            Err(TokenStoreError::NotFound)
+        )
+    }
+}
+
+pub fn is_xuid(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// The services these commands read. Fixed outside tests: there is no setting
+/// that sends the Player's token elsewhere.
+#[derive(Debug, Clone)]
+pub struct Endpoints {
+    pub social: String,
+    pub presence: String,
+    pub profile: String,
+    pub achievements: String,
+}
+
+impl Default for Endpoints {
+    fn default() -> Self {
+        Self {
+            social: "https://social.xboxlive.com".into(),
+            presence: PRESENCE_URL.into(),
+            profile: "https://profile.xboxlive.com".into(),
+            achievements: "https://achievements.xboxlive.com".into(),
+        }
+    }
+}
+
+/// One request. `{xuid}` in the URL stands for the Player's own, which is only
+/// known once the token is there.
+pub struct Request {
+    pub what: &'static str,
+    pub url: String,
+    pub contract: &'static str,
+    /// A POST with this body, or a GET.
+    pub body: Option<Value>,
+}
+
+pub struct Api<P> {
+    pub client: reqwest::Client,
+    pub provider: P,
+    pub endpoints: Endpoints,
+    pub language: String,
+    pub timeout: Duration,
+    session: Option<Session>,
+    /// The first session's Player. A sign-in replaced by another account's
+    /// must not continue the first one's list.
+    player: Option<String>,
+}
+
+impl<P: SessionProvider> Api<P> {
+    pub fn new(client: reqwest::Client, provider: P, language: String) -> Self {
+        Self {
+            client,
+            provider,
+            endpoints: Endpoints::default(),
+            language,
+            timeout: REQUEST_TIMEOUT,
+            session: None,
+            player: None,
+        }
+    }
+
+    async fn session(&mut self) -> Result<&Session, Failure> {
+        if self.session.is_none() {
+            let session = self.provider.mint().await?;
+            let player = self.player.get_or_insert_with(|| session.xuid.clone());
+            if *player != session.xuid {
+                return Err(Failure::new(SIGNED_OUT, "another account signed in"));
+            }
+            self.session = Some(session);
+        }
+        self.session
+            .as_ref()
+            .ok_or_else(|| Failure::new(SIGN_IN_FAILED, "no session"))
+    }
+
+    /// The parsed answer, `Null` for an empty one. A 401 earns one new token,
+    /// since that is how the services say a token expired. Nothing else is
+    /// retried here.
+    pub async fn call(&mut self, request: &Request) -> Result<Value, Failure> {
+        let mut reminted = false;
+        loop {
+            let (status, headers, text) = self.exchange(request).await?;
+            let what = request.what;
+            let number = status.as_u16();
+            if status.is_success() {
+                if text.trim().is_empty() {
+                    return Ok(Value::Null);
+                }
+                return serde_json::from_str(&text).map_err(|e| {
+                    // Position only: serde quotes the text it choked on.
+                    Failure::new(
+                        BAD_RESPONSE,
+                        format!(
+                            "{what}: not JSON at line {} column {}",
+                            e.line(),
+                            e.column()
+                        ),
+                    )
+                });
+            }
+            if status == StatusCode::UNAUTHORIZED && !reminted {
+                reminted = true;
+                self.session = None;
+                continue;
+            }
+            let code = match number {
+                401 => SIGN_IN_EXPIRED,
+                403 => FORBIDDEN,
+                408 => TIMEOUT,
+                429 => THROTTLED,
+                500..=599 => UNAVAILABLE,
+                _ => REFUSED,
+            };
+            let retry_after = match number {
+                429 => Some(
+                    super::presence::retry_after(&headers)
+                        .or_else(|| throttle_period(&text))
+                        .unwrap_or(THROTTLE_FALLBACK),
+                ),
+                500..=599 => super::presence::retry_after(&headers),
+                _ => None,
+            };
+            return Err(Failure {
+                code,
+                retry_after,
+                // Not the body: it can name the account.
+                detail: format!("{what}: HTTP {number}"),
+            });
+        }
+    }
+
+    async fn exchange(
+        &mut self,
+        request: &Request,
+    ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), Failure> {
+        let (client, timeout, language) =
+            (self.client.clone(), self.timeout, self.language.clone());
+        let session = self.session().await?;
+        let url = request.url.replace("{xuid}", &session.xuid);
+        let builder = match &request.body {
+            Some(body) => client
+                .post(url)
+                .header("Content-Type", "application/json")
+                .body(body.to_string()),
+            None => client.get(url),
+        };
+        let failed = |e| Failure::transport(request.what, e);
+        let response = builder
+            .timeout(timeout)
+            .header("Authorization", &session.authorization)
+            .header("x-xbl-contract-version", request.contract)
+            .header("Accept", "application/json")
+            .header("Accept-Language", language)
+            .header("MS-CV", correlation_vector())
+            .send()
+            .await
+            .map_err(failed)?;
+        let status = response.status();
+        let headers = response.headers().clone();
+        // A body cut short is a dropped connection, not a bad answer.
+        let bytes = response.bytes().await.map_err(|e| {
+            let mut failure = failed(e);
+            if failure.code == BAD_RESPONSE {
+                failure.code = NETWORK;
+            }
+            failure
+        })?;
+        Ok((
+            status,
+            headers,
+            String::from_utf8_lossy(&bytes).into_owned(),
+        ))
+    }
+}
+
+/// `periodInSeconds` from the body of a 429, the window that has to pass.
+fn throttle_period(body: &str) -> Option<u64> {
+    serde_json::from_str::<Value>(body).ok()?["periodInSeconds"]
+        .as_u64()
+        .map(|seconds| seconds.clamp(1, 3600))
+}
+
+/// An [`Api`] for the Player `tokens` belongs to.
+pub fn player_api(
+    tokens: &TokenManager,
+    language: Option<String>,
+) -> Result<Api<PlayerSession<'_>>, Failure> {
+    // Its own client, so that the sign-in calls have a timeout too.
+    let client = reqwest::ClientBuilder::new()
+        .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .build()
+        .map_err(|e| Failure::new(NETWORK, format!("no HTTP client: {e}")))?;
+    let provider = PlayerSession {
+        client: client.clone(),
+        tokens,
+    };
+    let locale = ["LC_ALL", "LC_MESSAGES", "LANG"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .find(|value| !value.is_empty());
+    let language = language_tag(language.as_deref().or(locale.as_deref()));
+    Ok(Api::new(client, provider, language))
+}
+
+/// `ro_RO.UTF-8` as `ro-RO`. Anything that is not a language is `en-US`.
+pub fn language_tag(setting: Option<&str>) -> String {
+    let tag = setting
+        .unwrap_or_default()
+        .split(['.', '@'])
+        .next()
+        .unwrap_or_default()
+        .replace('_', "-");
+    let mut parts = tag.split('-');
+    let language = parts
+        .next()
+        .is_some_and(|p| (2..=3).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphabetic()));
+    let rest =
+        parts.all(|p| (2..=8).contains(&p.len()) && p.bytes().all(|b| b.is_ascii_alphanumeric()));
+    if language && rest {
+        tag
+    } else {
+        "en-US".into()
+    }
+}
+
+/// Run a one-shot command to its end or to [`COMMAND_TIMEOUT`].
+pub async fn within<T>(
+    limit: Duration,
+    work: impl Future<Output = Result<T, Failure>>,
+) -> Result<T, Failure> {
+    tokio::time::timeout(limit, work)
+        .await
+        .unwrap_or_else(|_| Err(Failure::new(TIMEOUT, "the command took too long")))
+}
+
+/// A non-empty string field.
+pub fn text(value: &Value) -> Option<&str> {
+    value.as_str().map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// A picture the caller may fetch: a web address, and nothing else.
+pub fn picture(value: &Value) -> Option<&str> {
+    text(value).filter(|url| {
+        reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
+    })
+}
+
+#[cfg(test)]
+pub(crate) mod tests;

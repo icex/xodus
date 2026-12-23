@@ -63,7 +63,7 @@ pub const PRESENCE_URL: &str = "https://userpresence.xboxlive.com";
 const PRESENCE_URL_ENV: &str = "XODUS_PRESENCE_URL";
 /// Every presence route answers in contract version 3.
 const CONTRACT_VERSION: &str = "3";
-const XBOXLIVE_RELYING_PARTY: &str = "http://xboxlive.com";
+pub(crate) const XBOXLIVE_RELYING_PARTY: &str = "http://xboxlive.com";
 
 /// The heartbeat bounds. The service says how long it will keep the record in
 /// `X-Heartbeat-After`; this keeps a missing or absurd value from either
@@ -448,7 +448,7 @@ pub fn backoff(failures: u32) -> u64 {
         .min(BACKOFF_MAX)
 }
 
-fn correlation_vector() -> String {
+pub(crate) fn correlation_vector() -> String {
     format!("{}.0", Uuid::new_v4().simple())
 }
 
@@ -1192,4 +1192,4 @@ pub async fn get(client: &reqwest::Client, tokens: &TokenManager, json: bool) ->
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

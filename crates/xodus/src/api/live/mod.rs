@@ -8,6 +8,7 @@ use crate::models::secrets::{LegacyToken, Token};
 use crate::models::soap;
 
 mod rst;
+pub use rst::RSTError;
 mod utils;
 
 pub const XML_HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
@@ -80,6 +81,16 @@ pub async fn exchange_device_token(
     device_response(envelope)
 }
 
+/// The `reqstatus` of a fault. A number, never a response body, credential or
+/// inline URL.
+pub(crate) fn fault_status(pp: Option<soap::PP>) -> Option<u32> {
+    let code = pp?.req_status?;
+    match code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => code.parse().ok(),
+    }
+}
+
 fn device_response(
     envelope: soap::Envelope,
 ) -> Result<soap::RequestSecurityTokenResponse, rst::RSTError> {
@@ -91,18 +102,7 @@ fn device_response(
             .next()
             .ok_or(rst::RSTError::EmptyDeviceTokenResponse),
         soap::BodyContent::Fault(_) => {
-            // Status is a number, never a response body, credential or inline URL.
-            let status = envelope
-                .header
-                .pp
-                .and_then(|pp| pp.req_status)
-                .and_then(|code| {
-                    if let Some(hex) = code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        code.parse::<u32>().ok()
-                    }
-                });
+            let status = fault_status(envelope.header.pp);
             Err(rst::RSTError::DeviceCredentialRejected { status })
         }
         _ => Err(rst::RSTError::UnexpectedDeviceTokenResponse),
@@ -126,14 +126,9 @@ pub async fn exchange_device_token_managed(
             else {
                 return Err(rst::RSTError::InvalidDeviceCredential);
             };
-            let issued = exchange_device_token(
-                client,
-                device.clone(),
-                &hosting_app,
-                &scope,
-                policy.clone(),
-            )
-            .await?;
+            let issued =
+                exchange_device_token(client, device.clone(), &hosting_app, &scope, policy.clone())
+                    .await?;
             Ok((issued, device))
         },
         || async {
