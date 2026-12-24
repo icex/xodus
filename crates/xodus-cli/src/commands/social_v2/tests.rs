@@ -367,3 +367,41 @@ async fn a_trace_log_names_nobody() {
     let line = text.lines().find(|line| !is_clean(line));
     assert!(line.is_none(), "{line:?}");
 }
+
+/// Not a test: `social` as a launcher starts it, for a launcher's own tests.
+/// Everything is the program's but the sign-in, which is made up, and the
+/// addresses, which are those of a stand-in for the services on this computer.
+/// Only a test program has this. The program itself has no setting that sends a
+/// token elsewhere.
+///
+/// XODUS_STAND_IN is `{"port":N,"xuid":"...","seconds":N,"arguments":[...]}`,
+/// with `null` for the XUID of somebody who is signed out. The answer is the
+/// line that begins with a brace.
+#[tokio::test]
+#[ignore = "started by a launcher's tests"]
+async fn stand_in() {
+    use clap::Parser;
+    let given = std::env::var("XODUS_STAND_IN").expect("XODUS_STAND_IN");
+    let given: Value = serde_json::from_str(&given).unwrap();
+    let arguments = given["arguments"].as_array().unwrap();
+    let arguments = arguments.iter().map(|word| word.as_str().unwrap());
+    let arguments = crate::CliArgs::parse_from(["xodus-cli"].into_iter().chain(arguments));
+    let crate::SubCommand::Social { action, language } = arguments.command else {
+        panic!("not a social command");
+    };
+    let mut provider = Fake::new();
+    match given["xuid"].as_str() {
+        Some(xuid) => provider.xuids = vec![xuid.to_string().leak()],
+        None => provider.signed_out.store(true, Ordering::SeqCst),
+    }
+    let mut api = api(
+        &format!("http://127.0.0.1:{}", given["port"].as_u64().unwrap()),
+        provider,
+    );
+    api.timeout = Duration::from_secs_f64(given["seconds"].as_f64().unwrap());
+    if let Some(language) = language {
+        api.language = language;
+    }
+    let code = report(Ok(api), action).await;
+    std::process::exit((code != ExitCode::SUCCESS).into());
+}

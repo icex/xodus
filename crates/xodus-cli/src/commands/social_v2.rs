@@ -261,8 +261,12 @@ async fn perform<P: SessionProvider>(
 
 /// `social`.
 pub async fn run(tokens: &TokenManager, action: Action, language: Option<String>) -> ExitCode {
+    report(social::player_api(tokens, language), action).await
+}
+
+async fn report<P: SessionProvider>(api: Result<Api<P>, Failure>, action: Action) -> ExitCode {
     let shape = action.shape();
-    let result = match social::player_api(tokens, language) {
+    let result = match api {
         Ok(mut api) => perform(&mut api, action, std::io::stdin(), COMMAND_TIMEOUT).await,
         Err(failure) => Err(failure),
     };
