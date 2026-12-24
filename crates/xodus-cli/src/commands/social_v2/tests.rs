@@ -371,8 +371,9 @@ async fn a_trace_log_names_nobody() {
 /// Not a test: `social` as a launcher starts it, for a launcher's own tests.
 /// Everything is the program's but the sign-in, which is made up, and the
 /// addresses, which are those of a stand-in for the services on this computer.
-/// Only a test program has this. The program itself has no setting that sends a
-/// token elsewhere.
+/// Only a test program has this. The program itself has no setting that names
+/// another address for a request with a token, neither for these commands nor
+/// for those of `presence`.
 ///
 /// XODUS_STAND_IN is `{"port":N,"xuid":"...","seconds":N,"arguments":[...]}`,
 /// with `null` for the XUID of somebody who is signed out. The answer is the

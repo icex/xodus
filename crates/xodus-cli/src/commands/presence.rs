@@ -57,9 +57,10 @@ use xodus::tokens::{TokenManager, store::TokenStoreError};
 
 use super::xblcheck::TitleIdentity;
 
-/// Where presence lives. `XODUS_PRESENCE_URL` replaces it, so tests can point
-/// both commands at a local server.
+/// Where presence lives. Only a test build has a setting that replaces it: the
+/// requests carry the Player's token.
 pub const PRESENCE_URL: &str = "https://userpresence.xboxlive.com";
+#[cfg(test)]
 const PRESENCE_URL_ENV: &str = "XODUS_PRESENCE_URL";
 /// Every presence route answers in contract version 3.
 const CONTRACT_VERSION: &str = "3";
@@ -89,10 +90,18 @@ const REQUEST_TIMEOUT: u64 = 30;
 /// Exit status when another runner holds the profile's lock.
 pub const EXIT_BUSY: u8 = 3;
 
+#[cfg(not(test))]
+pub fn base_url() -> String {
+    PRESENCE_URL.to_string()
+}
+
+/// `XODUS_PRESENCE_URL` can point both commands at a local server.
+#[cfg(test)]
 pub fn base_url() -> String {
     base_url_from(std::env::var(PRESENCE_URL_ENV).ok())
 }
 
+#[cfg(test)]
 fn base_url_from(setting: Option<String>) -> String {
     setting
         .map(|url| url.trim().trim_end_matches('/').to_string())
