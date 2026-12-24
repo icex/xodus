@@ -9,11 +9,14 @@ pub mod friends;
 pub mod license;
 pub mod login;
 pub mod logout;
+pub mod messages;
+pub mod people;
 pub mod presence;
 pub mod profiles;
 #[cfg(unix)]
 pub mod run;
 pub mod social;
+pub mod social_v2;
 pub mod splicense;
 pub mod streaming;
 pub mod xblcheck;

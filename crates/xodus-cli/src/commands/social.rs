@@ -1,8 +1,9 @@
-//! What `friends` and `achievements` share: the signed-in Player's token, one
-//! way of calling an Xbox service, and one set of outcomes.
+//! What `friends`, `achievements` and `social` share: the signed-in Player's
+//! token, one way of calling an Xbox service, and one set of outcomes.
 //!
-//! Both commands only read. They use a plain user token, as `presence get`
-//! does, for the Player `--profile` selects.
+//! They use a plain user token, as `presence get` does, for the Player
+//! `--profile` selects. Only `social` can change something, and it has more
+//! codes of its own: see `social_v2.rs`.
 //!
 //! With `--json`, a command that ends writes one JSON object. A good one has
 //! `"status":"ok"`. A failed one is
@@ -33,14 +34,15 @@
 //!
 //! The order of the keys in an object is not part of any of this.
 //!
-//! No token and no XUID is ever written, on stdout or on stderr. Errors from
-//! the HTTP client lose their URL first, because one route has the XUID in it.
+//! No token and no XUID is ever written, on stdout or on stderr, except that
+//! the JSON of `social` names other people by theirs. Errors from the HTTP
+//! client lose their URL first, because some routes have an XUID in them.
 
 use std::process::ExitCode;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use reqwest::StatusCode;
+use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use xodus::api::live::RSTError;
 use xodus::api::xbox::UserAuthError;
@@ -65,6 +67,10 @@ pub const UNAVAILABLE: &str = "unavailable";
 pub const REFUSED: &str = "refused";
 pub const BAD_RESPONSE: &str = "bad-response";
 
+/// What a failed write says in `outcome`.
+pub const NOT_DONE: &str = "not-done";
+pub const UNKNOWN: &str = "unknown";
+
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(20);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A one-shot command, sign-in and every page included, ends within this.
@@ -79,6 +85,10 @@ const DEVICE_REJECTED: u32 = 0x800488e5;
 pub struct Failure {
     pub code: &'static str,
     pub retry_after: Option<u64>,
+    /// The status of the answer, when a service gave one.
+    pub http: Option<u16>,
+    /// For a command that changes something: whether it did.
+    pub outcome: Option<&'static str>,
     pub detail: String,
 }
 
@@ -87,6 +97,8 @@ impl Failure {
         Self {
             code,
             retry_after: None,
+            http: None,
+            outcome: None,
             detail: detail.into(),
         }
     }
@@ -188,6 +200,8 @@ pub struct Shape {
     json: bool,
     /// One JSON object per line with an `event`, instead of one document.
     events: bool,
+    /// The command changes something, so a failure has an `outcome`.
+    writes: bool,
 }
 
 impl Shape {
@@ -196,6 +210,14 @@ impl Shape {
             command,
             json,
             events: false,
+            writes: false,
+        }
+    }
+
+    pub fn write(command: &'static str) -> Self {
+        Self {
+            writes: true,
+            ..Self::document(command, true)
         }
     }
 
@@ -204,6 +226,7 @@ impl Shape {
             command,
             json,
             events: true,
+            writes: false,
         }
     }
 
@@ -219,6 +242,9 @@ impl Shape {
         });
         if let Some(seconds) = failure.retry_after {
             value["retry_after"] = seconds.into();
+        }
+        if self.writes {
+            value["outcome"] = failure.outcome.unwrap_or(NOT_DONE).into();
         }
         value
     }
@@ -357,7 +383,7 @@ pub fn is_xuid(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// The services these commands read. Fixed outside tests: there is no setting
+/// The services these commands call. Fixed outside tests: there is no setting
 /// that sends the Player's token elsewhere.
 #[derive(Debug, Clone)]
 pub struct Endpoints {
@@ -365,6 +391,12 @@ pub struct Endpoints {
     pub presence: String,
     pub profile: String,
     pub achievements: String,
+    pub people: String,
+    pub privacy: String,
+    pub messages: String,
+    pub party: String,
+    pub titles: String,
+    pub notifications: String,
 }
 
 impl Default for Endpoints {
@@ -374,22 +406,36 @@ impl Default for Endpoints {
             presence: PRESENCE_URL.into(),
             profile: "https://profile.xboxlive.com".into(),
             achievements: "https://achievements.xboxlive.com".into(),
+            people: "https://peoplehub.xboxlive.com".into(),
+            privacy: "https://privacy.xboxlive.com".into(),
+            messages: "https://xblmessaging.xboxlive.com/network/xbox/users/me".into(),
+            party: "https://party.xboxlive.com".into(),
+            titles: "https://titlehub.xboxlive.com".into(),
+            notifications: "https://notificationinbox.xboxlive.com".into(),
         }
     }
 }
 
 /// One request. `{xuid}` in the URL stands for the Player's own, which is only
 /// known once the token is there.
+#[derive(Default)]
 pub struct Request {
     pub what: &'static str,
     pub url: String,
+    /// Empty for a service that has none.
     pub contract: &'static str,
-    /// A POST with this body, or a GET.
+    /// Without a method, a POST with this body, or a GET.
     pub body: Option<Value>,
+    pub method: Option<Method>,
+    pub header: Option<(&'static str, &'static str)>,
+    /// What the service's own numbers in a 400 or 403 to a write mean.
+    pub refusals: &'static [(u64, &'static str)],
 }
 
 pub struct Api<P> {
     pub client: reqwest::Client,
+    /// For writes. It must not follow redirects, which would send one twice.
+    pub write_client: reqwest::Client,
     pub provider: P,
     pub endpoints: Endpoints,
     pub language: String,
@@ -398,18 +444,44 @@ pub struct Api<P> {
     /// The first session's Player. A sign-in replaced by another account's
     /// must not continue the first one's list.
     player: Option<String>,
+    /// A write may have reached its service.
+    write_sent: bool,
 }
 
 impl<P: SessionProvider> Api<P> {
-    pub fn new(client: reqwest::Client, provider: P, language: String) -> Self {
+    pub fn new(
+        client: reqwest::Client,
+        write_client: reqwest::Client,
+        provider: P,
+        language: String,
+    ) -> Self {
         Self {
             client,
+            write_client,
             provider,
             endpoints: Endpoints::default(),
             language,
             timeout: REQUEST_TIMEOUT,
             session: None,
             player: None,
+            write_sent: false,
+        }
+    }
+
+    /// The Player's own XUID, known once a call was answered.
+    pub fn player(&self) -> Option<&str> {
+        self.player.as_deref()
+    }
+
+    /// Whether the command that ended in `failure` changed anything. Only a
+    /// clear refusal is a no. A 401 is not counted as one: the caller should
+    /// look before it lets anybody press the button again.
+    pub fn outcome(&self, failure: &Failure) -> &'static str {
+        match failure.http {
+            _ if !self.write_sent => NOT_DONE,
+            Some(401 | 408) => UNKNOWN,
+            Some(300..=499) => NOT_DONE,
+            _ => UNKNOWN,
         }
     }
 
@@ -431,16 +503,24 @@ impl<P: SessionProvider> Api<P> {
     /// since that is how the services say a token expired. Nothing else is
     /// retried here.
     pub async fn call(&mut self, request: &Request) -> Result<Value, Failure> {
+        Ok(self.call_marked(request).await?.0)
+    }
+
+    /// [`Self::call`], and whether the service says that it filled some fields
+    /// with defaults because something behind it failed.
+    pub async fn call_marked(&mut self, request: &Request) -> Result<(Value, bool), Failure> {
         let mut reminted = false;
         loop {
-            let (status, headers, text) = self.exchange(request).await?;
+            let (status, headers, text) = self.exchange(request, false).await?;
             let what = request.what;
-            let number = status.as_u16();
             if status.is_success() {
+                let defaults = headers
+                    .get("x-xbl-servicedefault")
+                    .is_some_and(|value| !value.is_empty());
                 if text.trim().is_empty() {
-                    return Ok(Value::Null);
+                    return Ok((Value::Null, defaults));
                 }
-                return serde_json::from_str(&text).map_err(|e| {
+                let answer = serde_json::from_str(&text).map_err(|e| {
                     // Position only: serde quotes the text it choked on.
                     Failure::new(
                         BAD_RESPONSE,
@@ -451,79 +531,150 @@ impl<P: SessionProvider> Api<P> {
                         ),
                     )
                 });
+                return Ok((answer?, defaults));
             }
             if status == StatusCode::UNAUTHORIZED && !reminted {
                 reminted = true;
                 self.session = None;
                 continue;
             }
-            let code = match number {
-                401 => UNAUTHORIZED,
-                403 => FORBIDDEN,
-                408 => TIMEOUT,
-                429 => THROTTLED,
-                500..=599 => UNAVAILABLE,
-                _ => REFUSED,
-            };
-            let retry_after = match number {
-                429 => Some(
-                    super::presence::retry_after(&headers)
-                        .or_else(|| throttle_period(&text))
-                        .unwrap_or(THROTTLE_FALLBACK),
-                ),
-                500..=599 => super::presence::retry_after(&headers),
-                _ => None,
-            };
-            return Err(Failure {
-                code,
-                retry_after,
-                // Not the body: it can name the account.
-                detail: format!("{what}: HTTP {number}"),
-            });
+            return Err(refusal(what, status, &headers, &text));
         }
+    }
+
+    /// Send a request that changes something, once. Whatever happens it is not
+    /// sent again, not even after a 401. Any 2xx is success: what the answer
+    /// says is not needed.
+    pub async fn write(&mut self, request: &Request) -> Result<(), Failure> {
+        let (status, headers, text) = self.exchange(request, true).await?;
+        if status.is_success() {
+            return Ok(());
+        }
+        let mut failure = refusal(request.what, status, &headers, &text);
+        if matches!(status.as_u16(), 400 | 403)
+            && let Some(number) = service_code(&text)
+        {
+            failure.detail.push_str(&format!(", code {number}"));
+            if let Some((_, code)) = request.refusals.iter().find(|(n, _)| *n == number) {
+                failure.code = code;
+            }
+        }
+        Err(failure)
     }
 
     async fn exchange(
         &mut self,
         request: &Request,
+        write: bool,
     ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), Failure> {
-        let (client, timeout, language) =
-            (self.client.clone(), self.timeout, self.language.clone());
+        let (timeout, language) = (self.timeout, self.language.clone());
+        let client = if write {
+            self.write_client.clone()
+        } else {
+            self.client.clone()
+        };
         let session = self.session().await?;
         let url = request.url.replace("{xuid}", &session.xuid);
-        let builder = match &request.body {
-            Some(body) => client
-                .post(url)
+        let method = request.method.clone().unwrap_or(match request.body {
+            Some(_) => Method::POST,
+            None => Method::GET,
+        });
+        let mut builder = client.request(method, url);
+        if let Some(body) = &request.body {
+            builder = builder
                 .header("Content-Type", "application/json")
-                .body(body.to_string()),
-            None => client.get(url),
-        };
+                .body(body.to_string());
+        } else if write {
+            // Some servers insist on it, and the HTTP client leaves it out.
+            builder = builder.header("Content-Length", "0");
+        }
+        if !request.contract.is_empty() {
+            builder = builder.header("x-xbl-contract-version", request.contract);
+        }
+        if let Some((name, value)) = request.header {
+            builder = builder.header(name, value);
+        }
         let failed = |e| Failure::transport(request.what, e);
-        let response = builder
+        let sending = builder
             .timeout(timeout)
             .header("Authorization", &session.authorization)
-            .header("x-xbl-contract-version", request.contract)
             .header("Accept", "application/json")
             .header("Accept-Language", language)
             .header("MS-CV", correlation_vector())
-            .send()
-            .await
-            .map_err(failed)?;
+            .send();
+        // Before the await: the command's own time limit can end it there.
+        self.write_sent |= write;
+        let response = match sending.await {
+            Ok(response) => response,
+            Err(e) => {
+                if write && e.is_connect() {
+                    self.write_sent = false;
+                }
+                return Err(failed(e));
+            }
+        };
         let status = response.status();
         let headers = response.headers().clone();
         // A body cut short is a dropped connection, not a bad answer.
-        let bytes = response.bytes().await.map_err(|e| {
-            let mut failure = failed(e);
-            if failure.code == BAD_RESPONSE {
-                failure.code = NETWORK;
+        let bytes = match response.bytes().await {
+            Ok(bytes) => bytes,
+            // The status has already said what became of the write.
+            Err(_) if write => Default::default(),
+            Err(e) => {
+                let mut failure = failed(e);
+                if failure.code == BAD_RESPONSE {
+                    failure.code = NETWORK;
+                }
+                return Err(failure);
             }
-            failure
-        })?;
+        };
         Ok((
             status,
             headers,
             String::from_utf8_lossy(&bytes).into_owned(),
         ))
+    }
+}
+
+/// The failure for an answer that is not a success.
+fn refusal(
+    what: &str,
+    status: StatusCode,
+    headers: &reqwest::header::HeaderMap,
+    text: &str,
+) -> Failure {
+    let number = status.as_u16();
+    let code = match number {
+        401 => UNAUTHORIZED,
+        403 => FORBIDDEN,
+        408 => TIMEOUT,
+        429 => THROTTLED,
+        500..=599 => UNAVAILABLE,
+        _ => REFUSED,
+    };
+    let retry_after = match number {
+        429 => Some(
+            super::presence::retry_after(headers)
+                .or_else(|| throttle_period(text))
+                .unwrap_or(THROTTLE_FALLBACK),
+        ),
+        500..=599 => super::presence::retry_after(headers),
+        _ => None,
+    };
+    Failure {
+        retry_after,
+        http: Some(number),
+        // Not the body: it can name the account.
+        ..Failure::new(code, format!("{what}: HTTP {number}"))
+    }
+}
+
+/// The number a service gives its reason in: `code`, as a number or as text.
+fn service_code(body: &str) -> Option<u64> {
+    let answer: Value = serde_json::from_str(body).ok()?;
+    match &answer["code"] {
+        Value::String(code) => code.parse().ok(),
+        code => code.as_u64(),
     }
 }
 
@@ -540,12 +691,15 @@ pub fn player_api(
     language: Option<String>,
 ) -> Result<Api<PlayerSession<'_>>, Failure> {
     // Its own client, so that the sign-in calls have a timeout too.
-    let client = reqwest::ClientBuilder::new()
-        .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
-        .build()
-        .map_err(|e| Failure::new(NETWORK, format!("no HTTP client: {e}")))?;
+    let builder = || {
+        reqwest::ClientBuilder::new()
+            .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(REQUEST_TIMEOUT)
+    };
+    let failed = |e| Failure::new(NETWORK, format!("no HTTP client: {e}"));
+    let client = builder().build().map_err(failed)?;
+    let write_client = no_redirects(builder()).build().map_err(failed)?;
     let provider = PlayerSession {
         client: client.clone(),
         tokens,
@@ -555,7 +709,11 @@ pub fn player_api(
         .filter_map(|name| std::env::var(name).ok())
         .find(|value| !value.is_empty());
     let language = language_tag(language.as_deref().or(locale.as_deref()));
-    Ok(Api::new(client, provider, language))
+    Ok(Api::new(client, write_client, provider, language))
+}
+
+fn no_redirects(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+    builder.redirect(reqwest::redirect::Policy::none())
 }
 
 /// `ro_RO.UTF-8` as `ro-RO`. Anything that is not a language is `en-US`.
@@ -599,6 +757,17 @@ pub fn picture(value: &Value) -> Option<&str> {
     text(value).filter(|url| {
         reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "https" | "http"))
     })
+}
+
+pub fn query_escape(text: &str) -> String {
+    text.bytes()
+        .map(|b| match b {
+            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
 }
 
 #[cfg(test)]

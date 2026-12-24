@@ -59,8 +59,10 @@ pub(crate) async fn server(answer: impl Fn(&Seen) -> Reply + Send + Sync + 'stat
 
 /// Every service on the one server, told apart by path.
 pub(crate) fn api(base: &str, provider: Fake) -> Api<Fake> {
+    let builder = || reqwest::Client::builder().no_proxy();
     let mut api = Api::new(
-        reqwest::Client::builder().no_proxy().build().unwrap(),
+        builder().build().unwrap(),
+        no_redirects(builder()).build().unwrap(),
         provider,
         "en-US".into(),
     );
@@ -69,6 +71,12 @@ pub(crate) fn api(base: &str, provider: Fake) -> Api<Fake> {
         presence: format!("{base}/presence"),
         profile: format!("{base}/profile"),
         achievements: format!("{base}/achievements"),
+        people: format!("{base}/people"),
+        privacy: format!("{base}/privacy"),
+        messages: format!("{base}/messages"),
+        party: format!("{base}/party"),
+        titles: format!("{base}/titles"),
+        notifications: format!("{base}/notifications"),
     };
     api
 }
@@ -78,7 +86,7 @@ fn request(base: &str) -> Request {
         what: "fixture",
         url: format!("{base}/users/xuid({{xuid}})/thing"),
         contract: "2",
-        body: None,
+        ..Request::default()
     }
 }
 
@@ -394,4 +402,5 @@ fn the_capabilities_are_advertised() {
     let capabilities = crate::commands::profiles::CAPABILITIES;
     assert!(capabilities.contains(&"friends-v1"));
     assert!(capabilities.contains(&"achievements-v1"));
+    assert!(capabilities.contains(&"social-v2"));
 }

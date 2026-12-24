@@ -116,6 +116,19 @@ enum SubCommand {
         )]
         language: Option<String>,
     },
+    #[command(
+        about = "Friends, requests, profile cards and chats as JSON; targets are read from stdin"
+    )]
+    Social {
+        #[command(subcommand)]
+        action: commands::social_v2::Action,
+        #[arg(
+            long,
+            global = true,
+            help = "Language for presence and title names, such as en-US (default: the session's locale)"
+        )]
+        language: Option<String>,
+    },
     #[command(about = "Read a title's achievements, or report new unlocks while it runs")]
     Achievements {
         #[command(subcommand)]
@@ -277,12 +290,13 @@ enum AchievementsAction {
     },
 }
 
-/// The friends and achievements commands promise a machine-readable outcome
+/// The friends, social and achievements commands promise a machine-readable outcome
 /// even for what goes wrong before they start.
 fn social_shape(command: &SubCommand) -> Option<commands::social::Shape> {
     use commands::social::Shape;
     match command {
         SubCommand::Friends { json, .. } => Some(Shape::document("friends", *json)),
+        SubCommand::Social { action, .. } => Some(action.shape()),
         SubCommand::Achievements { action } => Some(match action {
             AchievementsAction::List { json, .. } => Shape::document("achievements", *json),
             AchievementsAction::Watch { json, .. } => Shape::events("achievements", *json),
@@ -431,8 +445,8 @@ async fn main() -> ExitCode {
     // force provisioning (network + keychain access) just to run them. This
     // matters in practice: on a session with no usable secret-service
     // keychain, provisioning fails outright, which previously meant even
-    // these fully offline commands were unusable. The friends and achievements
-    // commands do it themselves, once they know there is a signed-in user, so
+    // these fully offline commands were unusable. The friends, social and
+    // achievements commands do it themselves, once they know there is a signed-in user, so
     // that a failure is reported in their own protocol.
     let needs_device_credentials = !matches!(
         args.command,
@@ -440,6 +454,7 @@ async fn main() -> ExitCode {
             | SubCommand::SpLicense { .. }
             | SubCommand::Logout { .. }
             | SubCommand::Friends { .. }
+            | SubCommand::Social { .. }
             | SubCommand::Achievements { .. }
     );
     if needs_device_credentials {
@@ -583,6 +598,9 @@ async fn main() -> ExitCode {
         }
         SubCommand::Friends { json, language } => {
             commands::friends::run(&tokens, json, language).await
+        }
+        SubCommand::Social { action, language } => {
+            commands::social_v2::run(&tokens, action, language).await
         }
         SubCommand::Achievements { action } => match action {
             AchievementsAction::List {

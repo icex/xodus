@@ -56,7 +56,7 @@ use xodus::tokens::TokenManager;
 use super::presence::{Timing, backoff, end_of_input, termination};
 use super::social::{
     self, Api, BAD_RESPONSE, COMMAND_TIMEOUT, Failure, Request, SCHEMA, SIGNED_OUT,
-    SessionProvider, Shape, diag, picture, text,
+    SessionProvider, Shape, diag, picture, query_escape, text,
 };
 
 const COMMAND: &str = "achievements";
@@ -209,7 +209,7 @@ async fn fetch<P: SessionProvider>(
                 what: COMMAND,
                 url,
                 contract: "2",
-                body: None,
+                ..Request::default()
             })
             .await?;
         let page = answer["achievements"]
@@ -233,17 +233,6 @@ async fn fetch<P: SessionProvider>(
         continuation = Some(token.to_string());
     }
     Ok((found, true))
-}
-
-fn query_escape(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                (b as char).to_string()
-            }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
 }
 
 pub async fn read<P: SessionProvider>(api: &mut Api<P>, title_id: u32) -> Result<Value, Failure> {

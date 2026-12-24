@@ -84,7 +84,7 @@ async fn people<P: SessionProvider>(
                     api.endpoints.social
                 ),
                 contract: "1",
-                body: None,
+                ..Request::default()
             })
             .await?;
         let page = answer["people"]
@@ -135,6 +135,7 @@ async fn presence<P: SessionProvider>(
             url: format!("{}/users/batch", api.endpoints.presence),
             contract: "3",
             body: Some(json!({"users": users, "level": "all"})),
+            ..Request::default()
         })
         .await?;
     let records = match answer {
@@ -168,6 +169,7 @@ async fn profiles<P: SessionProvider>(
                     "userIds": ids,
                     "settings": ["Gamertag", "GameDisplayPicRaw"],
                 })),
+                ..Request::default()
             })
             .await?;
         let users = answer["profileUsers"]
@@ -244,24 +246,39 @@ fn friend(
     if let Some(follows) = person.follows_you {
         entry.insert("follows_you".into(), follows.into());
     }
-    if let Some(record) = presence {
-        let state = record["state"].as_str().unwrap_or_default();
-        let state = ["Online", "Away", "Offline"]
-            .into_iter()
-            .find(|known| known.eq_ignore_ascii_case(state));
-        if let Some(state) = state {
-            entry.insert("state".into(), state.into());
-            let titles = playing(record);
-            if state != "Offline" && !titles.is_empty() {
-                entry.insert("playing".into(), titles.into());
-            }
+    if let Some(record) = presence
+        && let Some(state) = known_state(&record["state"])
+    {
+        entry.insert("state".into(), state.into());
+        let titles = playing(record);
+        if state != "Offline" && !titles.is_empty() {
+            entry.insert("playing".into(), titles.into());
         }
     }
     entry.into()
 }
 
-fn is_online(friend: &Value) -> bool {
+pub fn known_state(value: &Value) -> Option<&'static str> {
+    let state = value.as_str()?;
+    ["Online", "Away", "Offline"]
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(state))
+}
+
+pub fn is_online(friend: &Value) -> bool {
     matches!(friend["state"].as_str(), Some("Online" | "Away"))
+}
+
+/// Online people first, then favourites, then by name.
+pub fn sort(friends: &mut [Value]) {
+    friends.sort_by_cached_key(|f| {
+        (
+            !is_online(f),
+            f["favorite"] != true,
+            f["gamertag"].as_str().is_none(),
+            f["gamertag"].as_str().unwrap_or_default().to_lowercase(),
+        )
+    });
 }
 
 pub async fn read<P: SessionProvider>(api: &mut Api<P>) -> Result<Value, Failure> {
@@ -276,14 +293,7 @@ pub async fn read<P: SessionProvider>(api: &mut Api<P>) -> Result<Value, Failure
             .map(|p| friend(p, presence.get(&p.xuid), profiles.get(&p.xuid)))
             .collect();
     }
-    friends.sort_by_cached_key(|f| {
-        (
-            !is_online(f),
-            f["favorite"] != true,
-            f["gamertag"].as_str().is_none(),
-            f["gamertag"].as_str().unwrap_or_default().to_lowercase(),
-        )
-    });
+    sort(&mut friends);
     Ok(json!({
         "schema": SCHEMA,
         "command": "friends",
