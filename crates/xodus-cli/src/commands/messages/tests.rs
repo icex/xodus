@@ -321,7 +321,20 @@ async fn the_safety_settings_hide_what_they_should() {
 }
 
 #[tokio::test]
-async fn a_chat_that_does_not_exist_is_not_found() {
+async fn a_chat_that_does_not_exist_is_empty() {
+    // As the service was seen to answer.
+    let server = server(|_| ok(json!({"messages": [], "folder": "Unspecified"}))).await;
+    let answer = run(&server, Action::Conversation, stdin()).await.unwrap();
+    assert_eq!(
+        answer,
+        json!({"schema": 1, "command": "social conversation", "status": "ok",
+            "refresh_after": 10, "messages": []})
+    );
+    assert_eq!(server.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn a_person_whom_the_chats_do_not_know_is_not_found() {
     let server = server(|_| status(404)).await;
     let failure = run(&server, Action::Conversation, stdin())
         .await

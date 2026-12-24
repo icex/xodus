@@ -27,6 +27,8 @@
 //!       "sender":"2500000000000002","mine":false,"deleted":true,"parts":[]}],
 //!    "next":"<opaque>"}
 //!
+//! With somebody the Player never had a chat with, `messages` is empty.
+//!
 //! `next` goes back in for the page before this one, and is missing at the
 //! start of the chat. `mine` marks the Player's own messages, which have no
 //! `sender`. The sender `0` is Xbox itself. IDs are numbers too long for a

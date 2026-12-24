@@ -61,7 +61,7 @@
 //! A write is sent once and never repeated. The codes that only `social` has:
 //!
 //!   invalid-input     stdin was not what the command needs
-//!   not-found         the service knows no such person or chat
+//!   not-found         the service knows no such person
 //!   friends-full      the Player's friends list is full
 //!   people-full       the Player's list of people is full
 //!   needs-parent      a parent has to agree
