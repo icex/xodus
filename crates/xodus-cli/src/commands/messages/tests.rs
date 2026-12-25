@@ -380,7 +380,8 @@ async fn send_text_once() {
             .is_err()
         );
     }
-    let text = "Salut 👋";
+    // As long as it may be.
+    let text = &format!("Salut 👋{}", "x".repeat(249));
     let reply = run(
         &server,
         Action::SendMessage,
@@ -427,6 +428,26 @@ async fn nothing_is_sent_for_a_player_who_signs_out_or_to_themself() {
     assert_eq!(send(leaving, FRIEND).await, "signed-out");
     assert_eq!(send(Fake::new(), XUID).await, "invalid-input");
     assert!(server.seen().iter().all(|request| request.method == "GET"));
+}
+
+#[tokio::test]
+async fn nothing_is_sent_without_a_clear_permission() {
+    let after = vec![("Retry-After", "17".to_string())];
+    for (reply, code) in [
+        (Reply::HangUp, "network"),
+        (status(401), "unauthorized"),
+        (status(500), "unavailable"),
+        (Reply::Status(429, after, String::new()), "throttled"),
+        (status(200), "forbidden"),
+        (ok(json!({"isAllowed": "true"})), "forbidden"),
+    ] {
+        let server = server(move |_| reply.clone()).await;
+        let failure = run(&server, Action::SendMessage, stdin())
+            .await
+            .unwrap_err();
+        assert_eq!((failure.code, failure.outcome), (code, Some("not-done")));
+        assert!(server.seen().iter().all(|request| request.method == "GET"));
+    }
 }
 
 #[tokio::test]

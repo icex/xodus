@@ -97,6 +97,25 @@ mod title_claim_tests {
     }
 
     #[test]
+    fn text_needs_its_privilege_and_one_player() {
+        let can_send = |players: serde_json::Value| {
+            let response: XstsResponse = serde_json::from_value(serde_json::json!({
+                "NotAfter": "2030-01-01T00:00:00Z",
+                "Token": "synthetic-token",
+                "DisplayClaims": {"xui": players}
+            }))
+            .expect("user claims are supported");
+            response.can_send_text()
+        };
+        let player = |privileges| serde_json::json!({"uhs": "1", "prv": privileges});
+        assert!(can_send(serde_json::json!([player("185 252 254")])));
+        assert!(!can_send(serde_json::json!([player("185 2520")])));
+        assert!(!can_send(serde_json::json!([{"uhs": "1"}])));
+        assert!(!can_send(serde_json::json!([player("252"), player("252")])));
+        assert!(!can_send(serde_json::json!([])));
+    }
+
+    #[test]
     fn title_claim_remains_optional_for_user_and_device_tokens() {
         let response: XstsResponse = serde_json::from_value(serde_json::json!({
             "NotAfter": "2030-01-01T00:00:00Z",

@@ -64,11 +64,14 @@ pub(crate) fn is_look_up(seen: &Seen) -> bool {
     seen.method == "GET" && seen.path.starts_with("/people/")
 }
 
-/// The answer `reply` to the write, and a fitting person before it.
+/// The answer `reply` to the write, and before it a fitting person who takes
+/// messages.
 async fn writing(action: Action, reply: Reply) -> Server {
     server(move |seen| {
         if is_look_up(seen) {
             ok(fitting(action))
+        } else if seen.method == "GET" {
+            ok(json!({"isAllowed": true}))
         } else {
             reply.clone()
         }
@@ -118,7 +121,7 @@ async fn a_write_is_sent_once_and_says_what_is_known() {
             "not-done",
         ),
     ];
-    for action in WRITES {
+    for action in WRITES.into_iter().chain([Action::SendMessage]) {
         for (reply, code, outcome) in &cases {
             let server = writing(action, reply.clone()).await;
             let timeout = match reply {
