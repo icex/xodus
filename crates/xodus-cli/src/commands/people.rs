@@ -14,10 +14,11 @@
 //!       "party":{"id":"6f0d3c1e-0000-4000-8000-000000000001","join":"followed","count":2},
 //!       "tier":"Gold","gamerscore":12345}]}
 //!
-//! Sorted as `friends` does it. A field the service does not give is left out.
+//! Online people come first, then favourites, then by name. A field the service
+//! does not give is left out: no `state` is not the same as offline.
 //! `gamertag` has the suffix the Xbox apps show, `plain_gamertag` is the older
-//! form that `friends` gives. `title` is what the person has open, only while
-//! online. `party` is there when the service tells about the party; `join` is
+//! form without it. `title` is what the person has open, only while online.
+//! `party` is there when the service tells about the party; `join` is
 //! `followed` when friends can join, `local` when only invited people can, or
 //! `unknown`. `partial` means that a service behind this one failed and some
 //! fields may be wrong, such as somebody shown as offline.
@@ -73,7 +74,6 @@ use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
 use reqwest::Method;
 use serde_json::{Map, Value, json};
 
-use super::friends::{is_online, known_state, sort};
 use super::social::{
     Api, BAD_RESPONSE, Failure, Request, SessionProvider, UNAVAILABLE, is_xuid, picture, text,
 };
@@ -235,6 +235,29 @@ async fn ask<P: SessionProvider>(
         ));
     }
     Ok((answer, partial))
+}
+
+fn known_state(value: &Value) -> Option<&'static str> {
+    let state = value.as_str()?;
+    ["Online", "Away", "Offline"]
+        .into_iter()
+        .find(|known| known.eq_ignore_ascii_case(state))
+}
+
+fn is_online(friend: &Value) -> bool {
+    matches!(friend["state"].as_str(), Some("Online" | "Away"))
+}
+
+/// Online people first, then favourites, then by name.
+fn sort(friends: &mut [Value]) {
+    friends.sort_by_cached_key(|f| {
+        (
+            !is_online(f),
+            f["favorite"] != true,
+            f["gamertag"].as_str().is_none(),
+            f["gamertag"].as_str().unwrap_or_default().to_lowercase(),
+        )
+    });
 }
 
 fn persons(answer: &Value) -> Vec<Value> {

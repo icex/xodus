@@ -1,5 +1,5 @@
-//! What `friends`, `achievements` and `social` share: the signed-in Player's
-//! token, one way of calling an Xbox service, and one set of outcomes.
+//! What `achievements` and `social` share: the signed-in Player's token, one
+//! way of calling an Xbox service, and one set of outcomes.
 //!
 //! They use a plain user token, as `presence get` does, for the Player
 //! `--profile` selects. Only `social` can change something, and it has more
@@ -50,9 +50,7 @@ use xodus::models::secrets::Token;
 use xodus::tokens::{TokenManager, store::TokenStoreError};
 use xodus::xal;
 
-use super::presence::{
-    PRESENCE_URL, XBOXLIVE_RELYING_PARTY, correlation_vector, retry_after_value, scrub,
-};
+use super::presence::{XBOXLIVE_RELYING_PARTY, correlation_vector, retry_after_value, scrub};
 
 pub const SCHEMA: u32 = 1;
 
@@ -452,8 +450,6 @@ pub fn is_xuid(text: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct Endpoints {
     pub social: String,
-    pub presence: String,
-    pub profile: String,
     pub achievements: String,
     pub people: String,
     pub privacy: String,
@@ -467,8 +463,6 @@ impl Default for Endpoints {
     fn default() -> Self {
         Self {
             social: "https://social.xboxlive.com".into(),
-            presence: PRESENCE_URL.into(),
-            profile: "https://profile.xboxlive.com".into(),
             achievements: "https://achievements.xboxlive.com".into(),
             people: "https://peoplehub.xboxlive.com".into(),
             privacy: "https://privacy.xboxlive.com".into(),

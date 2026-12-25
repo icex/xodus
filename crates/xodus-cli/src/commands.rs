@@ -5,7 +5,6 @@ pub mod collections;
 pub mod download;
 pub mod extract;
 pub mod extract_eappx;
-pub mod friends;
 pub mod license;
 pub mod login;
 pub mod logout;

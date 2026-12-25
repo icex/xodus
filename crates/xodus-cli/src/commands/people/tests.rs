@@ -91,6 +91,23 @@ async fn odd_and_missing_fields_are_left_out() {
     assert!(answer.get("requests_received").is_none());
 }
 
+#[test]
+fn online_people_come_first_then_favourites_then_names() {
+    let person = |name: &str, state: &str, favorite: bool| json!({"gamertag": name, "state": state, "favorite": favorite});
+    let sorted = [
+        person("Wren", "Away", true),
+        person("ash", "Online", false),
+        person("Birch", "Online", false),
+        person("Yew", "Offline", true),
+        person("Alder", "Offline", false),
+        json!({"favorite": false}),
+    ];
+    let mut friends = sorted.to_vec();
+    friends.reverse();
+    sort(&mut friends);
+    assert_eq!(friends, sorted);
+}
+
 #[tokio::test]
 async fn a_list_with_defaults_in_it_is_partial() {
     let body = json!({"people": []}).to_string();

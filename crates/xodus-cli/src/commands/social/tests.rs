@@ -80,8 +80,6 @@ pub(crate) fn api(base: &str, provider: Fake) -> Api<Fake> {
     );
     api.endpoints = Endpoints {
         social: format!("{base}/social"),
-        presence: format!("{base}/presence"),
-        profile: format!("{base}/profile"),
         achievements: format!("{base}/achievements"),
         people: format!("{base}/people"),
         privacy: format!("{base}/privacy"),
@@ -409,13 +407,13 @@ fn a_failure_is_one_documented_object() {
     let mut failure = Failure::new(THROTTLED, SECRET);
     failure.retry_after = Some(7);
     assert_eq!(
-        Shape::document("friends", true).failure_json(&failure),
-        json!({"schema":1,"command":"friends","status":"error","code":"throttled","retry_after":7})
+        Shape::document("achievements", true).failure_json(&failure),
+        json!({"schema":1,"command":"achievements","status":"error","code":"throttled","retry_after":7})
     );
     let failure = Failure::new(FORBIDDEN, SECRET);
     assert_eq!(
-        Shape::document("friends", true).failure_json(&failure),
-        json!({"schema":1,"command":"friends","status":"error","code":"forbidden"})
+        Shape::document("achievements", true).failure_json(&failure),
+        json!({"schema":1,"command":"achievements","status":"error","code":"forbidden"})
     );
     assert_eq!(
         Shape::events("achievements", true).failure_json(&failure),
@@ -457,7 +455,6 @@ fn only_web_addresses_are_pictures() {
 #[test]
 fn the_capabilities_are_advertised() {
     let capabilities = crate::commands::profiles::CAPABILITIES;
-    assert!(capabilities.contains(&"friends-v1"));
     assert!(capabilities.contains(&"achievements-v1"));
     assert!(capabilities.contains(&"social-v2"));
 }

@@ -106,16 +106,6 @@ enum SubCommand {
         #[command(subcommand)]
         action: PresenceAction,
     },
-    #[command(about = "List the account's friends: who is online and what they play")]
-    Friends {
-        #[arg(long, default_value_t = false, help = "Emit JSON")]
-        json: bool,
-        #[arg(
-            long,
-            help = "Language for title names, such as en-US (default: the session's locale)"
-        )]
-        language: Option<String>,
-    },
     #[command(
         about = "Friends, requests, profile cards and chats as JSON; targets are read from stdin"
     )]
@@ -290,12 +280,11 @@ enum AchievementsAction {
     },
 }
 
-/// The friends, social and achievements commands promise a machine-readable outcome
-/// even for what goes wrong before they start.
+/// The social and achievements commands promise a machine-readable outcome even
+/// for what goes wrong before they start.
 fn social_shape(command: &SubCommand) -> Option<commands::social::Shape> {
     use commands::social::Shape;
     match command {
-        SubCommand::Friends { json, .. } => Some(Shape::document("friends", *json)),
         SubCommand::Social { action, .. } => Some(action.shape()),
         SubCommand::Achievements { action } => Some(match action {
             AchievementsAction::List { json, .. } => Shape::document("achievements", *json),
@@ -445,15 +434,14 @@ async fn main() -> ExitCode {
     // force provisioning (network + keychain access) just to run them. This
     // matters in practice: on a session with no usable secret-service
     // keychain, provisioning fails outright, which previously meant even
-    // these fully offline commands were unusable. The friends, social and
-    // achievements commands do it themselves, once they know there is a signed-in user, so
+    // these fully offline commands were unusable. The social and achievements
+    // commands do it themselves, once they know there is a signed-in user, so
     // that a failure is reported in their own protocol.
     let needs_device_credentials = !matches!(
         args.command,
         SubCommand::Clep { .. }
             | SubCommand::SpLicense { .. }
             | SubCommand::Logout { .. }
-            | SubCommand::Friends { .. }
             | SubCommand::Social { .. }
             | SubCommand::Achievements { .. }
     );
@@ -595,9 +583,6 @@ async fn main() -> ExitCode {
                     commands::presence::get(&client, &tokens, json).await
                 }
             }
-        }
-        SubCommand::Friends { json, language } => {
-            commands::friends::run(&tokens, json, language).await
         }
         SubCommand::Social { action, language } => {
             commands::social_v2::run(&tokens, action, language).await
