@@ -358,3 +358,78 @@ async fn marking_as_read_names_the_chat_and_the_message() {
             "horizonType": "Read", "horizon": "1200000000000000002"}]})
     );
 }
+
+#[tokio::test]
+async fn send_text_once() {
+    let server = server(|r| {
+        if r.method == "GET" {
+            ok(json!({"isAllowed":true}))
+        } else {
+            ok(json!({"messageId":"123"}))
+        }
+    })
+    .await;
+    for text in [" ".into(), "x".repeat(257), "a\0b".into()] {
+        assert!(
+            run(
+                &server,
+                Action::SendMessage,
+                json!({"xuid":FRIEND,"text":text})
+            )
+            .await
+            .is_err()
+        );
+    }
+    let text = "Salut 👋";
+    let reply = run(
+        &server,
+        Action::SendMessage,
+        json!({"xuid":FRIEND,"text":text}),
+    )
+    .await
+    .unwrap();
+    assert!(!reply.to_string().contains(text));
+    let seen = server.seen();
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|r| r.headers.contains_key("signature")));
+    assert!(seen[0].path.contains("CommunicateUsingText"));
+    let seen = &seen[1..];
+    assert_eq!(seen[0].method, "POST");
+    assert_eq!(
+        seen[0].path,
+        format!("/messages/conversations/users/xuid({FRIEND})")
+    );
+    assert_eq!(seen[0].headers["x-xbl-contract-version"], "1");
+    assert!(
+        seen[0].headers["x-xbl-clientseqnum"]
+            .parse::<u64>()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&seen[0].body).unwrap(),
+        json!({"parts":[{"contentType":"text","version":0,"text":text}]})
+    );
+}
+
+#[tokio::test]
+async fn denied_privacy_never_posts_and_ambiguous_receipts_never_retry() {
+    for allowed in [true, false] {
+        let server = server(move |r| {
+            if r.method == "GET" {
+                ok(json!({"isAllowed":allowed}))
+            } else {
+                status(200)
+            }
+        })
+        .await;
+        let err = run(&server, Action::SendMessage, stdin())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.outcome,
+            Some(if allowed { "unknown" } else { "not-done" })
+        );
+        assert_eq!(server.seen().len(), if allowed { 2 } else { 1 });
+    }
+}

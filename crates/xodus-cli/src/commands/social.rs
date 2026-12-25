@@ -45,7 +45,7 @@ use async_trait::async_trait;
 use reqwest::{Method, StatusCode};
 use serde_json::{Value, json};
 use xodus::api::live::RSTError;
-use xodus::api::xbox::UserAuthError;
+use xodus::api::xbox::{RequestSigner, UserAuthError};
 use xodus::models::secrets::Token;
 use xodus::tokens::{TokenManager, store::TokenStoreError};
 
@@ -279,6 +279,8 @@ pub struct Session {
 #[async_trait]
 pub trait SessionProvider: Send {
     async fn mint(&mut self) -> Result<Session, Failure>;
+    async fn chat(&mut self) -> Result<(Session, RequestSigner), Failure>;
+    fn unchanged(&self) -> bool;
     /// False only when the sign-in is gone. A store that cannot be read right
     /// now does not end a watch.
     fn signed_in(&mut self) -> bool;
@@ -313,10 +315,61 @@ where
 pub struct PlayerSession<'a> {
     client: reqwest::Client,
     tokens: &'a TokenManager,
+    chat_user: Option<String>,
 }
 
 #[async_trait]
 impl SessionProvider for PlayerSession<'_> {
+    fn unchanged(&self) -> bool {
+        self.tokens
+            .get_user()
+            .is_ok_and(|user| Some(&user.puid) == self.chat_user.as_ref())
+    }
+
+    async fn chat(&mut self) -> Result<(Session, RequestSigner), Failure> {
+        let user = self
+            .tokens
+            .get_user()
+            .map_err(|_| Failure::new(SIGNED_OUT, "no Player"))?;
+        self.chat_user = Some(user.puid);
+        // Use the launcher's own sign-in application. No game's title ID.
+        let identity = xodus::auth::sisu_identity_for(
+            &self.client,
+            self.tokens,
+            super::login::CLIENT_ID,
+            None,
+        )
+        .await
+        .map_err(|_| Failure::new(SIGN_IN_FAILED, "Xbox chat authorization failed"))?;
+        let signer = RequestSigner::from_pkcs8(&identity.key_pkcs8)
+            .ok_or_else(|| Failure::new(SIGN_IN_FAILED, "no chat signer"))?;
+        let token = xodus::api::xbox::request_xsts_token(
+            &self.client,
+            identity.user_token,
+            Some(identity.device_token),
+            Some(identity.title_token),
+            XBOXLIVE_RELYING_PARTY,
+            Some(&signer),
+        )
+        .await
+        .map_err(|_| Failure::new(SIGN_IN_FAILED, "Xbox chat session failed"))?;
+        if !token.can_send_text() {
+            return Err(Failure::new(FORBIDDEN, "text communication is disabled"));
+        }
+        let xuid = token
+            .xuid()
+            .filter(|v| is_xuid(v) && token.user_hash().is_some())
+            .ok_or_else(|| Failure::new(SIGN_IN_FAILED, "missing Player"))?
+            .to_owned();
+        Ok((
+            Session {
+                xuid,
+                authorization: xodus::api::xbox::get_xsts_auth_header(token),
+            },
+            signer,
+        ))
+    }
+
     async fn mint(&mut self) -> Result<Session, Failure> {
         // The user first: with nobody signed in there is nothing to ask the
         // network, and no device to register.
@@ -562,13 +615,84 @@ impl<P: SessionProvider> Api<P> {
         Err(failure)
     }
 
+    /// One proof-bound session for both permission and delivery. A 2xx
+    /// without a message ID is ambiguous, so never retry the POST.
+    pub async fn send_text(&mut self, peer: &str, text: &str) -> Result<(), Failure> {
+        let (session, signer) = self.provider.chat().await?;
+        if session.xuid == peer || !self.provider.unchanged() {
+            return Err(Failure::new(
+                super::social_v2::INVALID_INPUT,
+                "invalid chat participants",
+            ));
+        }
+        let privacy = format!(
+            "{}/users/me/permission/validate?setting=CommunicateUsingText&target=xuid%28{peer}%29",
+            self.endpoints.privacy
+        );
+        let target = format!(
+            "{}/conversations/users/xuid({peer})",
+            self.endpoints.messages
+        );
+        self.session = Some(session);
+        let check = Request {
+            what: "chat permission",
+            url: privacy,
+            contract: "1",
+            header: Some(("X-RequestedServiceVersion", "1")),
+            ..Request::default()
+        };
+        let (status, headers, body) = self.exchange_signed(&check, false, Some(&signer)).await?;
+        if !status.is_success() {
+            return Err(refusal(check.what, status, &headers, &body));
+        }
+        if serde_json::from_str::<Value>(&body)
+            .ok()
+            .is_none_or(|v| v["isAllowed"] != true)
+        {
+            return Err(Failure::new(FORBIDDEN, "text communication is not allowed"));
+        }
+        if !self.provider.unchanged() {
+            return Err(Failure::new(SIGNED_OUT, "Player changed"));
+        }
+        let post = Request {
+            what: "send message",
+            url: target,
+            contract: "1",
+            body: Some(json!({"parts":[{"contentType":"text","version":0,"text":text}]})),
+            ..Request::default()
+        };
+        let (status, headers, body) = self.exchange_signed(&post, true, Some(&signer)).await?;
+        if !status.is_success() {
+            return Err(refusal(post.what, status, &headers, &body));
+        }
+        let value: Value = serde_json::from_str(&body).unwrap_or_default();
+        if !self.provider.unchanged()
+            || !value["error"].is_null()
+            || !value["messageId"].as_str().is_some_and(|id| {
+                !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
+            })
+        {
+            return Err(Failure::new(BAD_RESPONSE, "no confirmed message ID"));
+        }
+        Ok(())
+    }
+
     async fn exchange(
         &mut self,
         request: &Request,
         write: bool,
     ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), Failure> {
+        self.exchange_signed(request, write, None).await
+    }
+
+    async fn exchange_signed(
+        &mut self,
+        request: &Request,
+        write: bool,
+        signer: Option<&RequestSigner>,
+    ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), Failure> {
         let (timeout, language) = (self.timeout, self.language.clone());
-        let client = if write {
+        let client = if write || signer.is_some() {
             self.write_client.clone()
         } else {
             self.client.clone()
@@ -579,7 +703,29 @@ impl<P: SessionProvider> Api<P> {
             Some(_) => Method::POST,
             None => Method::GET,
         });
-        let mut builder = client.request(method, url);
+        let mut builder = client.request(method.clone(), &url);
+        if let Some(signer) = signer {
+            let body = request
+                .body
+                .as_ref()
+                .map(Value::to_string)
+                .unwrap_or_default();
+            builder = builder.header(
+                "Signature",
+                signer.sign(
+                    1,
+                    method.as_str(),
+                    &xodus::api::xbox::path_and_query(&url),
+                    &session.authorization,
+                    body.as_bytes(),
+                    8192,
+                ),
+            );
+            if write {
+                builder =
+                    builder.header("X-Xbl-ClientSeqNum", chrono::Utc::now().timestamp_millis());
+            }
+        }
         if let Some(body) = &request.body {
             builder = builder
                 .header("Content-Type", "application/json")
@@ -701,6 +847,7 @@ pub fn player_api(
     let client = builder().build().map_err(failed)?;
     let write_client = no_redirects(builder()).build().map_err(failed)?;
     let provider = PlayerSession {
+        chat_user: None,
         client: client.clone(),
         tokens,
     };

@@ -15,9 +15,7 @@
 //!   social block            and `unblock`                      needs a person
 //!   social mark-read        mark a chat as read                needs a message
 //!
-//! There is no command that sends a message: Xbox answers such a request with
-//! success and then drops the message. There is none that joins a party either,
-//! since that takes a voice connection.
+//!   social send-message     send one text to a person          needs a text
 //!
 //! # Input
 //!
@@ -25,6 +23,7 @@
 //! every user of the machine can see those:
 //!
 //!   a person    {"xuid":"2500000000000002"}
+//!   a text      {"xuid":"2500000000000002","text":"Hello"}
 //!   a chat      {"xuid":"2500000000000002","next":"<from the page before>"}
 //!   a message   {"conversation_id":"c0000000-...","message_id":"1200000000000000002"}
 //!
@@ -125,6 +124,8 @@ pub enum Action {
     Unblock,
     #[command(about = "Mark a chat as read up to a message")]
     MarkRead,
+    #[command(about = "Send a one-to-one text message")]
+    SendMessage,
 }
 
 impl Action {
@@ -144,6 +145,7 @@ impl Action {
             Self::Unfavorite => "social unfavorite",
             Self::Block => "social block",
             Self::Unblock => "social unblock",
+            Self::SendMessage => "social send-message",
             Self::MarkRead => "social mark-read",
         }
     }
@@ -216,6 +218,7 @@ async fn dispatch<P: SessionProvider>(
         Action::PartyInvites => people::party_invites(api).await,
         Action::Conversations => messages::conversations(api).await,
         Action::Conversation => messages::conversation(api, input).await,
+        Action::SendMessage => messages::send_message(api, input).await,
         Action::MarkRead => messages::mark_read(api, input).await,
         Action::Accept
         | Action::Decline

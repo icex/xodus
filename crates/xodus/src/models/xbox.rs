@@ -41,6 +41,8 @@ struct DisplayClaims {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct XuiClaim {
     uhs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prv: Option<String>,
     gtg: Option<String>,
     xid: Option<String>,
     mgt: Option<String>,
@@ -112,6 +114,11 @@ impl XstsResponse {
             .xui
             .first()
             .map(|claim| claim.uhs.as_str())
+    }
+
+    pub fn can_send_text(&self) -> bool {
+        matches!(self.display_claims.xui.as_slice(), [user] if user.prv.as_deref()
+            .is_some_and(|p| p.split_ascii_whitespace().any(|id| id == "252")))
     }
 
     pub fn xuid(&self) -> Option<&str> {

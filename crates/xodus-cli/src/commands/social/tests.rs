@@ -40,6 +40,13 @@ impl SessionProvider for Fake {
         })
     }
 
+    async fn chat(&mut self) -> Result<(Session, RequestSigner), Failure> {
+        Ok((self.mint().await?, RequestSigner::generate()))
+    }
+    fn unchanged(&self) -> bool {
+        !self.signed_out.load(Ordering::SeqCst)
+    }
+
     fn signed_in(&mut self) -> bool {
         !self.signed_out.load(Ordering::SeqCst)
     }

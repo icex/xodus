@@ -36,7 +36,7 @@ const READS: [Action; 7] = [
 
 /// Good input for any command.
 pub(crate) fn stdin() -> Value {
-    json!({"xuid": FRIEND, "conversation_id": CHAT, "message_id": "1200000000000000002"})
+    json!({"xuid": FRIEND, "text":"private text", "conversation_id": CHAT, "message_id": "1200000000000000002"})
 }
 
 pub(crate) async fn run(server: &Server, action: Action, input: Value) -> Result<Value, Failure> {
@@ -81,9 +81,16 @@ fn writes(server: &Server) -> usize {
 }
 
 fn is_clean(text: &str) -> bool {
-    ![FRIEND, XUID, CHAT, SECRET, "1200000000000000002"]
-        .iter()
-        .any(|secret| text.contains(secret))
+    ![
+        FRIEND,
+        XUID,
+        CHAT,
+        SECRET,
+        "private text",
+        "1200000000000000002",
+    ]
+    .iter()
+    .any(|secret| text.contains(secret))
 }
 
 #[tokio::test]
@@ -196,7 +203,7 @@ async fn a_write_cut_off_by_the_command_limit_is_unknown_and_one_never_sent_is_n
 #[tokio::test]
 async fn nobody_signed_in_is_said_and_nothing_is_sent() {
     let server = server(|_| status(200)).await;
-    for action in READS.into_iter().chain(WRITES) {
+    for action in READS.into_iter().chain(WRITES).chain([Action::SendMessage]) {
         let fake = Fake::new();
         fake.signed_out.store(true, Ordering::SeqCst);
         let mut api = api(&server.base, fake);
@@ -260,7 +267,7 @@ async fn bad_input_reaches_no_service_and_is_not_repeated() {
         json!({"conversation_id": "", "message_id": "1"}),
         json!({"conversation_id": CHAT, "message_id": "12x"}),
     ];
-    for action in READS.into_iter().chain(WRITES) {
+    for action in READS.into_iter().chain(WRITES).chain([Action::SendMessage]) {
         let inputs = match action {
             Action::MarkRead => &bad_message[..],
             action if action.reads_stdin() => &bad_person[..],
@@ -314,21 +321,20 @@ async fn one_line_is_enough_and_stdin_may_stay_open() {
 }
 
 #[test]
-fn targets_are_not_arguments_and_there_is_no_sending() {
+fn targets_and_text_are_never_arguments() {
     use clap::{Command, Subcommand};
     let command = Action::augment_subcommands(Command::new("social"));
     for sub in command.get_subcommands() {
         assert_eq!(sub.get_arguments().count(), 0, "{}", sub.get_name());
-        assert!(!sub.get_name().contains("send"));
     }
     // The name in the answer is the one that was typed.
-    for action in READS.into_iter().chain(WRITES) {
+    for action in READS.into_iter().chain(WRITES).chain([Action::SendMessage]) {
         let typed = action.name().strip_prefix("social ").unwrap();
         assert!(command.find_subcommand(typed).is_some(), "{typed}");
     }
     assert_eq!(
         command.get_subcommands().count(),
-        READS.len() + WRITES.len()
+        READS.len() + WRITES.len() + 1
     );
 }
 
@@ -357,8 +363,8 @@ async fn a_trace_log_names_nobody() {
     // For the whole process: one for this thread alone is switched off at
     // random by the other tests, which have none.
     tracing::subscriber::set_global_default(subscriber).unwrap();
-    for action in READS.into_iter().chain(WRITES) {
-        let server = writing(action, status(200)).await;
+    for action in READS.into_iter().chain(WRITES).chain([Action::SendMessage]) {
+        let server = writing(action, ok(json!({"isAllowed":true,"messageId":"123"}))).await;
         let _ = run(&server, action, stdin()).await;
         assert!(!server.seen().is_empty());
     }

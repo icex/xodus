@@ -393,5 +393,24 @@ pub async fn mark_read<P: SessionProvider>(
     Ok(Map::new())
 }
 
+pub async fn send_message<P: SessionProvider>(
+    api: &mut Api<P>,
+    input: &Value,
+) -> Result<Map<String, Value>, Failure> {
+    let peer = target(input)?;
+    let text = input["text"]
+        .as_str()
+        .filter(|s| {
+            !s.trim().is_empty()
+                && s.chars().count() <= 256
+                && !s
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+        })
+        .ok_or_else(|| Failure::new(INVALID_INPUT, "invalid message text"))?;
+    api.send_text(peer, text).await?;
+    Ok(Map::new())
+}
+
 #[cfg(test)]
 mod tests;

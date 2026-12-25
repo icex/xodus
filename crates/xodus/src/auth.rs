@@ -71,7 +71,7 @@ pub async fn do_sisu(
     client: &Client,
     manager: &TokenManager,
     client_id: &str,
-    title_id: i64,
+    title_id: impl Into<Option<i64>>,
 ) -> Result<
     (
         XalAuthenticator,
@@ -162,7 +162,7 @@ pub async fn do_sisu(
     let mut auth = XalAuthenticator::new(
         XalAppParameters {
             client_id: client_id.to_owned(),
-            title_id: Some(title_id.to_string()),
+            title_id: title_id.into().map(|id| id.to_string()),
             auth_scopes: vec![],
             redirect_uri: None,
             client_secret: None,
@@ -370,7 +370,7 @@ pub async fn sisu_identity_for(
     client: &Client,
     manager: &TokenManager,
     client_id: &str,
-    title_id: i64,
+    title_id: impl Into<Option<i64>>,
 ) -> Result<SisuIdentity, String> {
     use p256::pkcs8::EncodePrivateKey;
 

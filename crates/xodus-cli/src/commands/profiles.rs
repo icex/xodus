@@ -6,13 +6,15 @@ use xodus::tokens::{TokenManager, store::TokenStoreError};
 /// What a launcher can rely on this client for, read from `account-profiles
 /// --json`. `presence-v1` is the `presence run` and `presence get` protocol,
 /// `friends-v1` is `friends`, `achievements-v1` is `achievements list` and
-/// `achievements watch`, and `social-v2` is every `social` command.
+/// `achievements watch`, and `social-v2` covers friends and chat reads.
+/// `send-message-v1` adds native one-to-one text sends.
 pub const CAPABILITIES: &[&str] = &[
     "store-player-accounts",
     "presence-v1",
     "friends-v1",
     "achievements-v1",
     "social-v2",
+    "send-message-v1",
 ];
 
 pub fn manager(root: &Path, id: Option<&str>) -> Result<TokenManager, TokenStoreError> {
