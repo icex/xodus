@@ -14,7 +14,6 @@
 //!   social favorite         and `unfavorite`                   needs a person
 //!   social block            and `unblock`                      needs a person
 //!   social mark-read        mark a chat as read                needs a message
-//!
 //!   social send-message     send one text to a person          needs a text
 //!
 //! # Input

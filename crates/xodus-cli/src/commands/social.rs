@@ -48,6 +48,7 @@ use xodus::api::live::RSTError;
 use xodus::api::xbox::{RequestSigner, UserAuthError};
 use xodus::models::secrets::Token;
 use xodus::tokens::{TokenManager, store::TokenStoreError};
+use xodus::xal;
 
 use super::presence::{
     PRESENCE_URL, XBOXLIVE_RELYING_PARTY, correlation_vector, retry_after_value, scrub,
@@ -112,13 +113,7 @@ impl Failure {
     }
 
     fn transport(what: &str, error: reqwest::Error) -> Self {
-        let code = if error.is_timeout() {
-            TIMEOUT
-        } else if error.is_decode() {
-            BAD_RESPONSE
-        } else {
-            NETWORK
-        };
+        let code = transport_code(error.is_timeout(), error.is_decode());
         Self::new(code, format!("{what}: {}", error.without_url()))
     }
 
@@ -153,9 +148,22 @@ impl Failure {
     }
 }
 
+fn transport_code(is_timeout: bool, is_decode: bool) -> &'static str {
+    if is_timeout {
+        TIMEOUT
+    } else if is_decode {
+        BAD_RESPONSE
+    } else {
+        NETWORK
+    }
+}
+
 impl From<UserAuthError> for Failure {
     fn from(error: UserAuthError) -> Self {
         match error {
+            UserAuthError::Store(TokenStoreError::NotFound) => {
+                Self::new(SIGNED_OUT, "no account is signed in")
+            }
             UserAuthError::Exchange(RSTError::Request(e)) => {
                 Self::sign_in_step("the Microsoft account service", e, SIGN_IN_FAILED)
             }
@@ -186,9 +194,26 @@ impl From<UserAuthError> for Failure {
             UserAuthError::Xsts { error, .. } => {
                 Self::sign_in_step("Xbox authorization", error, FORBIDDEN)
             }
-            error @ (UserAuthError::Exchange(_) | UserAuthError::UnexpectedMsa(_)) => {
-                Self::new(SIGN_IN_FAILED, error.to_string())
+            // Another version of reqwest than ours.
+            UserAuthError::Sisu(xal::Error::ReqwestError(e)) => Self::new(
+                transport_code(e.is_timeout(), e.is_decode()),
+                format!("Xbox sign-in: {}", e.without_url()),
+            ),
+            UserAuthError::Sisu(xal::Error::JsonHttpResponseError {
+                status, headers, ..
+            }) => {
+                let retry_after = headers.get("retry-after").and_then(|v| v.to_str().ok());
+                Self::sign_in_status(
+                    "Xbox sign-in",
+                    status.as_u16(),
+                    retry_after.and_then(retry_after_value),
+                    SIGN_IN_FAILED,
+                )
             }
+            error @ (UserAuthError::Store(_)
+            | UserAuthError::Exchange(_)
+            | UserAuthError::UnexpectedMsa(_)
+            | UserAuthError::Sisu(_)) => Self::new(SIGN_IN_FAILED, error.to_string()),
         }
     }
 }
@@ -315,32 +340,27 @@ where
 pub struct PlayerSession<'a> {
     client: reqwest::Client,
     tokens: &'a TokenManager,
-    chat_user: Option<String>,
+    /// Whose sign-in [`SessionProvider::chat`] used.
+    chat_tokens: Option<TokenManager>,
 }
 
 #[async_trait]
 impl SessionProvider for PlayerSession<'_> {
     fn unchanged(&self) -> bool {
-        self.tokens
-            .get_user()
-            .is_ok_and(|user| Some(&user.puid) == self.chat_user.as_ref())
+        let tokens = self.chat_tokens.as_ref();
+        tokens.is_some_and(|tokens| tokens.get_user().is_ok())
     }
 
     async fn chat(&mut self) -> Result<(Session, RequestSigner), Failure> {
-        let user = self
-            .tokens
-            .get_user()
-            .map_err(|_| Failure::new(SIGNED_OUT, "no Player"))?;
-        self.chat_user = Some(user.puid);
+        // This sign-in stores a renewed token. Pinned, it cannot do that for an
+        // account that signed out meanwhile.
+        let tokens = self.tokens.clone().pin_user();
+        let tokens = tokens.map_err(UserAuthError::from)?;
+        let tokens = self.chat_tokens.insert(tokens);
         // Use the launcher's own sign-in application. No game's title ID.
-        let identity = xodus::auth::sisu_identity_for(
-            &self.client,
-            self.tokens,
-            super::login::CLIENT_ID,
-            None,
-        )
-        .await
-        .map_err(|_| Failure::new(SIGN_IN_FAILED, "Xbox chat authorization failed"))?;
+        let identity =
+            xodus::auth::authenticate_sisu(&self.client, tokens, super::login::CLIENT_ID, None)
+                .await?;
         let signer = RequestSigner::from_pkcs8(&identity.key_pkcs8)
             .ok_or_else(|| Failure::new(SIGN_IN_FAILED, "no chat signer"))?;
         let token = xodus::api::xbox::request_xsts_token(
@@ -352,7 +372,7 @@ impl SessionProvider for PlayerSession<'_> {
             Some(&signer),
         )
         .await
-        .map_err(|_| Failure::new(SIGN_IN_FAILED, "Xbox chat session failed"))?;
+        .map_err(|error| Failure::sign_in_step("Xbox authorization", error, FORBIDDEN))?;
         if !token.can_send_text() {
             return Err(Failure::new(FORBIDDEN, "text communication is disabled"));
         }
@@ -373,18 +393,9 @@ impl SessionProvider for PlayerSession<'_> {
     async fn mint(&mut self) -> Result<Session, Failure> {
         // The user first: with nobody signed in there is nothing to ask the
         // network, and no device to register.
-        let user = match self.tokens.get_user_sts_token() {
-            Ok(Token::Legacy(user)) => user,
-            Ok(_) => return Err(Failure::new(SIGN_IN_FAILED, "unsupported user token form")),
-            Err(TokenStoreError::NotFound) => {
-                return Err(Failure::new(SIGNED_OUT, "no account is signed in"));
-            }
-            Err(error) => {
-                return Err(Failure::new(
-                    SIGN_IN_FAILED,
-                    format!("could not read the sign-in: {error}"),
-                ));
-            }
+        let user = self.tokens.get_user_sts_token();
+        let Token::Legacy(user) = user.map_err(UserAuthError::from)? else {
+            return Err(Failure::new(SIGN_IN_FAILED, "unsupported user token form"));
         };
         xodus::tokens::device::ensure_device_credentials(&self.client, self.tokens)
             .await
@@ -619,10 +630,10 @@ impl<P: SessionProvider> Api<P> {
     /// without a message ID is ambiguous, so never retry the POST.
     pub async fn send_text(&mut self, peer: &str, text: &str) -> Result<(), Failure> {
         let (session, signer) = self.provider.chat().await?;
-        if session.xuid == peer || !self.provider.unchanged() {
+        if session.xuid == peer {
             return Err(Failure::new(
                 super::social_v2::INVALID_INPUT,
-                "invalid chat participants",
+                "a message to the Player themself",
             ));
         }
         let privacy = format!(
@@ -847,7 +858,7 @@ pub fn player_api(
     let client = builder().build().map_err(failed)?;
     let write_client = no_redirects(builder()).build().map_err(failed)?;
     let provider = PlayerSession {
-        chat_user: None,
+        chat_tokens: None,
         client: client.clone(),
         tokens,
     };

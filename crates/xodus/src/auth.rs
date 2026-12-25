@@ -10,6 +10,7 @@ use xal::{
     XalAuthenticator,
 };
 
+use crate::api::xbox::UserAuthError;
 use crate::models::live::ExchangeUserTokenOutcome;
 use crate::models::secrets::Token;
 use crate::models::soap;
@@ -78,13 +79,10 @@ pub async fn do_sisu(
         xal::response::SisuRPSAuthorizationResponse,
         xal::response::DeviceToken,
     ),
-    Box<dyn std::error::Error>,
+    UserAuthError,
 > {
     let Token::Legacy(token) = manager.get_user_sts_token()? else {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "error",
-        )));
+        return Err(UserAuthError::UnexpectedMsa("unsupported user token form"));
     };
     let scope = "xboxlive.signin";
     let (device_token_resp, device_token) = crate::api::live::exchange_device_token_managed(
@@ -97,10 +95,9 @@ pub async fn do_sisu(
     .await?;
 
     let Token::Compact(ms_device_token) = device_token_resp.into() else {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "error",
-        )));
+        return Err(UserAuthError::UnexpectedMsa(
+            "unsupported device token form",
+        ));
     };
 
     let user_token = crate::api::live::exchange_user_token(
@@ -121,14 +118,18 @@ pub async fn do_sisu(
     )
     .await?;
 
-    let ExchangeUserTokenOutcome::Issued(
-        soap::BodyContent::RequestSecurityTokenResponseCollection(mut collection),
-    ) = user_token
-    else {
-        return Err(Box::new(std::io::Error::new(
-            std::io::ErrorKind::BrokenPipe,
-            "error",
-        )));
+    let mut collection = match user_token {
+        ExchangeUserTokenOutcome::Issued(
+            soap::BodyContent::RequestSecurityTokenResponseCollection(collection),
+        ) => collection,
+        ExchangeUserTokenOutcome::Fault(pp) => {
+            return Err(UserAuthError::Fault {
+                status: crate::api::live::fault_status(pp),
+            });
+        }
+        ExchangeUserTokenOutcome::Issued(_) => {
+            return Err(UserAuthError::UnexpectedMsa("unexpected MSA response"));
+        }
     };
 
     if let Some(sts) = collection.security_tokens.pop() {
@@ -143,19 +144,14 @@ pub async fn do_sisu(
             tracing::warn!("Failed to persist refreshed STS token: {err}");
         }
     }
-    let token = collection
-        .security_tokens
-        .into_iter()
-        .next()
-        .ok_or_else(|| std::io::Error::other("MSA returned no user token for SISU"))?;
-    let token: Token = token.into();
+    let token = collection.security_tokens.into_iter().next();
+    let token: Token = token
+        .ok_or(UserAuthError::UnexpectedMsa("MSA returned no user token"))?
+        .into();
     let user_token = match token {
         Token::Compact(t) => t,
         Token::Legacy(_) => {
-            return Err(Box::new(std::io::Error::new(
-                std::io::ErrorKind::BrokenPipe,
-                "error",
-            )));
+            return Err(UserAuthError::UnexpectedMsa("unsupported MSA token form"));
         }
     };
 
@@ -372,16 +368,26 @@ pub async fn sisu_identity_for(
     client_id: &str,
     title_id: impl Into<Option<i64>>,
 ) -> Result<SisuIdentity, String> {
+    authenticate_sisu(client, manager, client_id, title_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// [`sisu_identity_for`], for a caller that has to know what failed.
+pub async fn authenticate_sisu(
+    client: &Client,
+    manager: &TokenManager,
+    client_id: &str,
+    title_id: impl Into<Option<i64>>,
+) -> Result<SisuIdentity, UserAuthError> {
     use p256::pkcs8::EncodePrivateKey;
 
-    let (auth, resp, device) = do_sisu(client, manager, client_id, title_id)
-        .await
-        .map_err(|e| format!("SISU failed: {e}"))?;
+    let (auth, resp, device) = do_sisu(client, manager, client_id, title_id).await?;
 
     let key = auth.request_signer().keypair;
     let key_pkcs8 = key
         .to_pkcs8_der()
-        .map_err(|e| format!("could not export the SISU signing key: {e}"))?
+        .map_err(|_| UserAuthError::UnexpectedMsa("could not export the SISU signing key"))?
         .as_bytes()
         .to_vec();
 

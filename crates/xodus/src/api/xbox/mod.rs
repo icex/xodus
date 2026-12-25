@@ -28,10 +28,13 @@ fn claims_wanted() -> bool {
     !std::env::var("XODUS_DEVICE_TOKEN").is_ok_and(|v| v == "0")
 }
 
-/// Which step of [`authenticate_user`] failed, so a caller can tell an expired
-/// sign-in from a dead network. The messages carry no token.
+/// Which step of [`authenticate_user`] or [`crate::auth::authenticate_sisu`]
+/// failed, so a caller can tell an expired sign-in from a dead network. The
+/// messages carry no token.
 #[derive(Debug, thiserror::Error)]
 pub enum UserAuthError {
+    #[error("could not read the sign-in: {0}")]
+    Store(#[from] crate::tokens::store::TokenStoreError),
     #[error("MSA user token exchange failed: {0}")]
     Exchange(#[from] crate::api::live::RSTError),
     /// Microsoft answered the stored sign-in with a fault. The status is the
@@ -48,6 +51,8 @@ pub enum UserAuthError {
         #[source]
         error: reqwest::Error,
     },
+    #[error("SISU failed: {0}")]
+    Sisu(#[from] xal::Error),
 }
 
 /// [`authenticate_user`], with the failure as text.

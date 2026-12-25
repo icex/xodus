@@ -11,6 +11,8 @@ pub(crate) const SECRET: &str = "eyJTESTSECRETTOKENaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 pub(crate) const XUID: &str = "2535400000000001";
 
 pub(crate) struct Fake {
+    /// The Player signs out while [`SessionProvider::chat`] signs in.
+    pub(crate) leaves: bool,
     pub(crate) mints: Arc<AtomicUsize>,
     pub(crate) signed_out: Arc<AtomicBool>,
     /// The XUID of mint n, the last one repeating.
@@ -20,6 +22,7 @@ pub(crate) struct Fake {
 impl Fake {
     pub(crate) fn new() -> Self {
         Self {
+            leaves: false,
             mints: Arc::default(),
             signed_out: Arc::default(),
             xuids: vec![XUID],
@@ -41,7 +44,9 @@ impl SessionProvider for Fake {
     }
 
     async fn chat(&mut self) -> Result<(Session, RequestSigner), Failure> {
-        Ok((self.mint().await?, RequestSigner::generate()))
+        let session = self.mint().await?;
+        self.signed_out.fetch_or(self.leaves, Ordering::SeqCst);
+        Ok((session, RequestSigner::generate()))
     }
     fn unchanged(&self) -> bool {
         !self.signed_out.load(Ordering::SeqCst)
@@ -305,6 +310,51 @@ fn an_account_service_outage_is_not_a_failed_sign_in() {
     assert_eq!(outcome(503, Some("9")), (UNAVAILABLE, Some(9)));
     assert_eq!(outcome(500, None), (UNAVAILABLE, None));
     assert_eq!(outcome(400, None), (SIGN_IN_FAILED, None));
+}
+
+#[test]
+fn a_failed_xbox_sign_in_says_what_kind_it_was() {
+    let outcome = |status: u16, retry_after: Option<&str>| {
+        let mut error = xal::Error::JsonHttpResponseError {
+            status: status.try_into().unwrap(),
+            url: String::new(),
+            headers: Box::default(),
+            body: SECRET.into(),
+            inner: serde_json::from_str::<Value>("").unwrap_err(),
+        };
+        if let (xal::Error::JsonHttpResponseError { headers, .. }, Some(seconds)) =
+            (&mut error, retry_after)
+        {
+            headers.insert("retry-after", seconds.parse().unwrap());
+        }
+        let failure = Failure::from(UserAuthError::Sisu(error));
+        assert!(!failure.detail.contains(SECRET));
+        (failure.code, failure.retry_after)
+    };
+    assert_eq!(outcome(429, Some("40")), (THROTTLED, Some(40)));
+    assert_eq!(outcome(503, None), (UNAVAILABLE, None));
+    assert_eq!(outcome(401, None), (SIGN_IN_FAILED, None));
+    // No token in a good answer.
+    assert_eq!(outcome(200, None), (SIGN_IN_FAILED, None));
+    assert_eq!(transport_code(true, false), TIMEOUT);
+    assert_eq!(transport_code(false, true), BAD_RESPONSE);
+    assert_eq!(transport_code(false, false), NETWORK);
+}
+
+#[tokio::test]
+async fn sending_with_nobody_signed_in_is_signed_out_and_a_bad_store_is_not() {
+    let tokens = TokenManager::with_memory();
+    let mut session = PlayerSession {
+        client: reqwest::Client::new(),
+        tokens: &tokens,
+        chat_tokens: None,
+    };
+    let failure = session.chat().await.err().unwrap();
+    assert_eq!(failure.code, SIGNED_OUT);
+    assert!(!session.unchanged());
+    let locked = TokenStoreError::Io(std::io::Error::other("locked"));
+    let failure = Failure::from(UserAuthError::Store(locked));
+    assert_eq!(failure.code, SIGN_IN_FAILED);
 }
 
 /// Sign in with these faults in turn, then well. The result, the attempts and

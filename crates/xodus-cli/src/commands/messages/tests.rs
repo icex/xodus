@@ -1,6 +1,6 @@
 use super::*;
 use crate::commands::presence::tests::{Reply, Seen};
-use crate::commands::social::tests::{XUID, ok, server, status};
+use crate::commands::social::tests::{Fake, XUID, api, ok, server, status};
 use crate::commands::social_v2::Action;
 use crate::commands::social_v2::tests::{CHAT, FRIEND, run, stdin};
 
@@ -410,6 +410,23 @@ async fn send_text_once() {
         serde_json::from_str::<Value>(&seen[0].body).unwrap(),
         json!({"parts":[{"contentType":"text","version":0,"text":text}]})
     );
+}
+
+#[tokio::test]
+async fn nothing_is_sent_for_a_player_who_signs_out_or_to_themself() {
+    let server = server(|_| ok(json!({"isAllowed": true, "messageId": "123"}))).await;
+    let send = |provider, to: &str| {
+        let input = json!({"xuid": to, "text": "hi"});
+        let mut api = api(&server.base, provider);
+        async move { send_message(&mut api, &input).await.unwrap_err().code }
+    };
+    let leaving = Fake {
+        leaves: true,
+        ..Fake::new()
+    };
+    assert_eq!(send(leaving, FRIEND).await, "signed-out");
+    assert_eq!(send(Fake::new(), XUID).await, "invalid-input");
+    assert!(server.seen().iter().all(|request| request.method == "GET"));
 }
 
 #[tokio::test]

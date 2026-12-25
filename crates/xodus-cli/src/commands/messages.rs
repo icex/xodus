@@ -41,6 +41,11 @@
 //! that has such a mark while the settings could not be read.
 //!
 //! `social mark-read` takes the ID of the newest message that was seen.
+//!
+//! `social send-message` takes up to 256 characters, without control characters
+//! other than tabs and line breaks. It asks the service first whether the two may
+//! write to each other. `forbidden` is a no to that, or an account that may not
+//! write to anybody. An answer without a message ID counts as `unknown`.
 
 use std::cmp::Reverse;
 
