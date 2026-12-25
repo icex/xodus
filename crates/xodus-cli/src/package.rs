@@ -12,7 +12,11 @@ use xodus::tokens::TokenManager;
 pub fn available_version(package: &PackageDetails) -> Option<&str> {
     let version = package.version.trim();
     let fields: Vec<&str> = version.split('.').take(4).collect();
-    if fields.len() != 4 || fields.iter().any(|field| field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit())) {
+    if fields.len() != 4
+        || fields
+            .iter()
+            .any(|field| field.is_empty() || !field.bytes().all(|b| b.is_ascii_digit()))
+    {
         return None;
     }
     let prefix_len = fields.iter().map(|field| field.len()).sum::<usize>() + 3;
