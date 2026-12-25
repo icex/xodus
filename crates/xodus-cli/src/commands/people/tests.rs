@@ -403,10 +403,12 @@ async fn a_state_that_is_not_certain_stops_them_too() {
     let lacking = json!({"people": [{"xuid": FRIEND, "isFriendRequestReceived": true}]});
     let headers = vec![("x-xbl-servicedefault", "people".to_string())];
     let fits = fitting(Action::Decline).to_string();
+    let nobody = Reply::Status(200, headers.clone(), json!({"people": []}).to_string());
     let defaults = Reply::Status(200, headers, fits);
     for (reply, code) in [
         (ok(lacking), "bad-response"),
         (defaults, "unavailable"),
+        (nobody, "unavailable"),
         (status(500), "unavailable"),
     ] {
         let server = server(move |_| reply.clone()).await;

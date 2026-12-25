@@ -564,15 +564,16 @@ async fn still_fits<P: SessionProvider>(
     xuid: &str,
 ) -> Result<Result<(), Option<Value>>, Failure> {
     let (raw, partial) = look_up(api, xuid, "detail").await?;
-    let Some(raw) = raw else {
-        return Ok(Err(None));
-    };
+    // Also when they are not in the answer at all.
     if partial {
         return Err(Failure::new(
             UNAVAILABLE,
             "person: some fields are defaults",
         ));
     }
+    let Some(raw) = raw else {
+        return Ok(Err(None));
+    };
     let flag = |name: &str| {
         raw[name]
             .as_bool()
