@@ -7,8 +7,9 @@ use xodus::tokens::{TokenManager, store::TokenStoreError};
 /// --json`. `presence-v1` is the `presence run` and `presence get` protocol,
 /// `achievements-v1` is `achievements list` and `achievements watch`, and
 /// `social-v2` covers friends and chat reads. `send-message-v1` adds native
-/// one-to-one text sends, `social-search-v1` is `social search`, and
-/// `add-friend-v1` is `social add-friend`.
+/// one-to-one text sends, `social-search-v1` is `social search`,
+/// `add-friend-v1` is `social add-friend`, and `chat-session-v1` is
+/// `social chat-session`.
 pub const CAPABILITIES: &[&str] = &[
     "store-player-accounts",
     "presence-v1",
@@ -17,6 +18,7 @@ pub const CAPABILITIES: &[&str] = &[
     "send-message-v1",
     "social-search-v1",
     "add-friend-v1",
+    "chat-session-v1",
 ];
 
 pub fn manager(root: &Path, id: Option<&str>) -> Result<TokenManager, TokenStoreError> {

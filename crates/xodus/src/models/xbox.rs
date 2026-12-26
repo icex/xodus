@@ -25,6 +25,9 @@ pub struct UserAuthProperties {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 #[serde(rename_all = "PascalCase")]
 pub struct XstsResponse {
+    /// By the clock of the service, as `not_after` is.
+    #[serde(default)]
+    pub issue_instant: Option<chrono::DateTime<chrono::Utc>>,
     pub not_after: chrono::DateTime<chrono::Utc>,
     pub token: String,
     display_claims: DisplayClaims,

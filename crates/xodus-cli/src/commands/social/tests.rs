@@ -10,6 +10,7 @@ pub(crate) const SECRET: &str = "eyJTESTSECRETTOKENaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 /// The Player's own, and so never to be written.
 pub(crate) const XUID: &str = "2535400000000001";
 
+#[derive(Clone)]
 pub(crate) struct Fake {
     /// The Player signs out while [`SessionProvider::chat`] signs in.
     pub(crate) leaves: bool,
@@ -17,6 +18,8 @@ pub(crate) struct Fake {
     pub(crate) signed_out: Arc<AtomicBool>,
     /// The XUID of mint n, the last one repeating.
     pub(crate) xuids: Vec<&'static str>,
+    /// Until when each session is good.
+    pub(crate) until: i64,
 }
 
 impl Fake {
@@ -26,6 +29,7 @@ impl Fake {
             mints: Arc::default(),
             signed_out: Arc::default(),
             xuids: vec![XUID],
+            until: i64::MAX,
         }
     }
 }
@@ -40,6 +44,7 @@ impl SessionProvider for Fake {
         Ok(Session {
             authorization: format!("XBL3.0 x=1234;{SECRET}-{}", n + 1),
             xuid: self.xuids[n.min(self.xuids.len() - 1)].to_string(),
+            until: self.until,
         })
     }
 
@@ -459,4 +464,19 @@ fn the_capabilities_are_advertised() {
     assert!(capabilities.contains(&"social-v2"));
     assert!(capabilities.contains(&"social-search-v1"));
     assert!(capabilities.contains(&"add-friend-v1"));
+    assert!(capabilities.contains(&"chat-session-v1"));
+}
+
+#[test]
+fn a_token_is_used_as_long_as_it_was_given_whatever_this_clock_says() {
+    let token = |issued: Value| -> XstsResponse {
+        serde_json::from_value(json!({"IssueInstant": issued, "Token": "synthetic",
+            "NotAfter": "2020-01-01T16:00:00Z", "DisplayClaims": {}}))
+        .unwrap()
+    };
+    let left = |token| usable_until(&token) - chrono::Utc::now().timestamp();
+    let hours = left(token(json!("2020-01-01T00:00:00Z")));
+    assert!((16 * 3600 - RENEW_BEFORE - 5..=16 * 3600 - RENEW_BEFORE).contains(&hours));
+    // Without its beginning there is only this clock.
+    assert!(left(token(Value::Null)) < 0);
 }

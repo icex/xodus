@@ -19,6 +19,8 @@
 //!   social block            and `unblock`                      needs a person
 //!   social mark-read        mark a chat as read                needs a message
 //!   social send-message     send one text to a person          needs a text
+//!   social chat-session     the last ones and `conversation` for one open chat,
+//!                           until stdin closes: see `chat_session.rs`
 //!
 //! # Input
 //!
@@ -91,13 +93,13 @@ use serde_json::{Map, Value};
 use xodus::tokens::TokenManager;
 
 use super::social::{self, Api, COMMAND_TIMEOUT, Failure, SCHEMA, SessionProvider, Shape, is_xuid};
-use super::{messages, people};
+use super::{chat_session, messages, people};
 
 pub const INVALID_INPUT: &str = "invalid-input";
 pub const NOT_FOUND: &str = "not-found";
 
 /// More than any input, and little enough to hold.
-const INPUT_MAX: u64 = 16 * 1024;
+pub const INPUT_MAX: u64 = 16 * 1024;
 
 #[derive(Subcommand, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -137,6 +139,8 @@ pub enum Action {
     MarkRead,
     #[command(about = "Send a one-to-one text message")]
     SendMessage,
+    #[command(about = "Read and write one chat until stdin closes or SIGTERM")]
+    ChatSession,
 }
 
 impl Action {
@@ -160,6 +164,7 @@ impl Action {
             Self::Unblock => "social unblock",
             Self::SendMessage => "social send-message",
             Self::MarkRead => "social mark-read",
+            Self::ChatSession => "social chat-session",
         }
     }
 
@@ -174,7 +179,7 @@ impl Action {
         )
     }
 
-    fn writes(self) -> bool {
+    pub fn writes(self) -> bool {
         self.reads_stdin() && !matches!(self, Self::Search | Self::Person | Self::Conversation)
     }
 
@@ -218,7 +223,7 @@ pub fn target(input: &Value) -> Result<&str, Failure> {
         .ok_or_else(|| Failure::new(INVALID_INPUT, "stdin: no xuid"))
 }
 
-async fn dispatch<P: SessionProvider>(
+pub async fn dispatch<P: SessionProvider>(
     api: &mut Api<P>,
     action: Action,
     input: &Value,
@@ -234,6 +239,7 @@ async fn dispatch<P: SessionProvider>(
         Action::Conversation => messages::conversation(api, input).await,
         Action::SendMessage => messages::send_message(api, input).await,
         Action::MarkRead => messages::mark_read(api, input).await,
+        Action::ChatSession => Err(Failure::new(INVALID_INPUT, "not one command")),
         Action::AddFriend
         | Action::Accept
         | Action::Decline
@@ -261,6 +267,15 @@ async fn perform<P: SessionProvider>(
         dispatch(api, action, &input).await
     })
     .await;
+    finish(api, action, result)
+}
+
+/// The whole answer, or a failure that says what became of a write.
+pub fn finish<P: SessionProvider>(
+    api: &Api<P>,
+    action: Action,
+    result: Result<Map<String, Value>, Failure>,
+) -> Result<Value, Failure> {
     match result {
         Ok(mut answer) => {
             answer.insert("schema".into(), SCHEMA.into());
@@ -279,6 +294,9 @@ async fn perform<P: SessionProvider>(
 
 /// `social`.
 pub async fn run(tokens: &TokenManager, action: Action, language: Option<String>) -> ExitCode {
+    if action == Action::ChatSession {
+        return chat_session::run(tokens, language).await;
+    }
     report(social::player_api(tokens, language), action).await
 }
 

@@ -362,7 +362,7 @@ fn targets_and_text_are_never_arguments() {
     }
     assert_eq!(
         command.get_subcommands().count(),
-        READS.len() + WRITES.len() + 1
+        READS.len() + WRITES.len() + 2
     );
 }
 
@@ -396,6 +396,7 @@ async fn a_trace_log_names_nobody() {
         let _ = run(&server, action, stdin()).await;
         assert!(!server.seen().is_empty());
     }
+    crate::commands::chat_session::tests::one_of_each().await;
     let text = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
     assert!(text.contains("TRACE"), "nothing was logged");
     let line = text.lines().find(|line| !is_clean(line));
@@ -429,14 +430,25 @@ async fn stand_in() {
         Some(xuid) => provider.xuids = vec![xuid.to_string().leak()],
         None => provider.signed_out.store(true, Ordering::SeqCst),
     }
-    let mut api = api(
-        &format!("http://127.0.0.1:{}", given["port"].as_u64().unwrap()),
-        provider,
-    );
-    api.timeout = Duration::from_secs_f64(given["seconds"].as_f64().unwrap());
-    if let Some(language) = language {
-        api.language = language;
+    let base = format!("http://127.0.0.1:{}", given["port"].as_u64().unwrap());
+    let api = |provider| {
+        let mut api = api(&base, provider);
+        api.timeout = Duration::from_secs_f64(given["seconds"].as_f64().unwrap());
+        if let Some(language) = &language {
+            api.language.clone_from(language);
+        }
+        api
+    };
+    if action == Action::ChatSession {
+        let (reads, sends) = (api(provider.clone()), api(provider));
+        let (stdin, stop) = (
+            std::io::stdin(),
+            crate::commands::presence::termination().unwrap(),
+        );
+        let result = chat_session::serve(reads, sends, stdin, chat_session::say, stop).await;
+        std::process::exit(result.is_err().into());
     }
+    let api = api(provider);
     let code = report(Ok(api), action).await;
     std::process::exit((code != ExitCode::SUCCESS).into());
 }

@@ -389,7 +389,10 @@ async fn send_text_once() {
     )
     .await
     .unwrap();
-    assert!(!reply.to_string().contains(text));
+    assert_eq!(
+        reply,
+        json!({"schema": 1, "command": "social send-message", "status": "ok", "message_id": "123"})
+    );
     let seen = server.seen();
     assert_eq!(seen.len(), 2);
     assert!(seen.iter().all(|r| r.headers.contains_key("signature")));

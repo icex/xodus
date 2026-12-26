@@ -45,7 +45,11 @@
 //! `social send-message` takes up to 256 characters, without control characters
 //! other than tabs and line breaks. It asks the service first whether the two may
 //! write to each other. `forbidden` is a no to that, or an account that may not
-//! write to anybody. An answer without a message ID counts as `unknown`.
+//! write to anybody. An answer without a message ID counts as `unknown`. A good
+//! one is in `message_id`, as `social conversation` will give it:
+//!
+//!   {"schema":1,"command":"social send-message","status":"ok",
+//!    "message_id":"1200000000000000003"}
 
 use std::cmp::Reverse;
 
@@ -402,6 +406,13 @@ pub async fn send_message<P: SessionProvider>(
     api: &mut Api<P>,
     input: &Value,
 ) -> Result<Map<String, Value>, Failure> {
+    let (peer, text) = draft(input)?;
+    api.may_write(peer).await?;
+    api.post_text(peer, text).await.map(receipt)
+}
+
+/// To whom, and a text that can be sent.
+pub fn draft(input: &Value) -> Result<(&str, &str), Failure> {
     let peer = target(input)?;
     let text = input["text"]
         .as_str()
@@ -413,8 +424,11 @@ pub async fn send_message<P: SessionProvider>(
                     .any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
         })
         .ok_or_else(|| Failure::new(INVALID_INPUT, "invalid message text"))?;
-    api.send_text(peer, text).await?;
-    Ok(Map::new())
+    Ok((peer, text))
+}
+
+pub fn receipt(id: String) -> Map<String, Value> {
+    Map::from_iter([("message_id".to_string(), id.into())])
 }
 
 #[cfg(test)]

@@ -30,6 +30,8 @@ pub(crate) enum Reply {
     HangUp,
     /// Read the request and never answer it.
     Stall,
+    /// Answer it with 200 and this after a while.
+    Late(Duration, String),
 }
 
 fn ok(heartbeat: Option<&str>) -> Reply {
@@ -47,6 +49,7 @@ pub(crate) type Script = Arc<dyn Fn(&Seen, usize) -> Reply + Send + Sync>;
 
 pub(crate) struct Server {
     pub(crate) base: String,
+    pub(crate) connections: Arc<AtomicUsize>,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
@@ -73,18 +76,25 @@ impl Server {
         let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
         let posts = Arc::new(AtomicUsize::new(0));
         let recorded = seen.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else {
                     return;
                 };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let (script, recorded, posts) = (script.clone(), recorded.clone(), posts.clone());
                 tokio::spawn(async move {
                     let _ = serve(socket, script, recorded, posts).await;
                 });
             }
         });
-        Server { base, seen }
+        Server {
+            base,
+            connections,
+            seen,
+        }
     }
 
     pub(crate) fn seen(&self) -> Vec<Seen> {
@@ -183,6 +193,13 @@ async fn serve(
         match reply {
             Reply::HangUp => return Ok(()),
             Reply::Stall => std::future::pending::<()>().await,
+            Reply::Late(wait, body) => {
+                tokio::time::sleep(wait).await;
+                let length = body.len();
+                let response =
+                    format!("HTTP/1.1 200 Scripted\r\nContent-Length: {length}\r\n\r\n{body}");
+                socket.write_all(response.as_bytes()).await?;
+            }
             Reply::Status(code, headers, body) => {
                 let mut response = format!("HTTP/1.1 {code} Scripted\r\n");
                 for (name, value) in headers {
@@ -671,6 +688,7 @@ async fn network_failures_back_off_and_recover() {
     let base = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
     let gone = Server {
+        connections: Arc::default(),
         base,
         seen: Arc::default(),
     };

@@ -1,5 +1,6 @@
 pub mod account;
 pub mod achievements;
+pub mod chat_session;
 pub mod clep;
 pub mod collections;
 pub mod download;

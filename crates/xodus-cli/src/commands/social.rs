@@ -47,6 +47,7 @@ use serde_json::{Value, json};
 use xodus::api::live::RSTError;
 use xodus::api::xbox::{RequestSigner, UserAuthError};
 use xodus::models::secrets::Token;
+use xodus::models::xbox::XstsResponse;
 use xodus::tokens::{TokenManager, store::TokenStoreError};
 use xodus::xal;
 
@@ -76,6 +77,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// The long period of the services' rate limits, for a 429 that names none.
 const THROTTLE_FALLBACK: u64 = 300;
+/// A sign-in that is kept is not used in its last minutes, in seconds.
+const RENEW_BEFORE: i64 = 5 * 60;
+/// A connection that was idle for longer is not worth a try.
+const IDLE_CONNECTION: Duration = Duration::from_secs(30);
+/// How long a kept connection has to answer. After standby or in another network
+/// it can be gone without a word.
+const PROOF: Duration = Duration::from_secs(3);
 /// What MSA answers when it is the device, not the user, that it rejects.
 const DEVICE_REJECTED: u32 = 0x800488e5;
 
@@ -296,6 +304,22 @@ pub struct Session {
     /// `XBL3.0 x=<uhs>;<token>`.
     pub authorization: String,
     pub xuid: String,
+    /// Until when to use it, in seconds since 1970.
+    pub until: i64,
+}
+
+impl Session {
+    fn is_valid(&self) -> bool {
+        chrono::Utc::now().timestamp() < self.until
+    }
+}
+
+/// Until when to use a token: for as long as it was given, whatever the clock
+/// of this computer says about its end.
+fn usable_until(token: &XstsResponse) -> i64 {
+    let now = chrono::Utc::now();
+    let lasts = token.not_after - token.issue_instant.unwrap_or(now);
+    now.timestamp() + lasts.num_seconds() - RENEW_BEFORE
 }
 
 /// Where sessions come from. Tests hand out fixed ones.
@@ -303,6 +327,7 @@ pub struct Session {
 pub trait SessionProvider: Send {
     async fn mint(&mut self) -> Result<Session, Failure>;
     async fn chat(&mut self) -> Result<(Session, RequestSigner), Failure>;
+    /// Whether the Player of the last sign-in is still signed in.
     fn unchanged(&self) -> bool;
     /// False only when the sign-in is gone. A store that cannot be read right
     /// now does not end a watch.
@@ -345,8 +370,8 @@ pub struct PlayerSession<'a> {
 #[async_trait]
 impl SessionProvider for PlayerSession<'_> {
     fn unchanged(&self) -> bool {
-        let tokens = self.chat_tokens.as_ref();
-        tokens.is_some_and(|tokens| tokens.get_user().is_ok())
+        let tokens = self.chat_tokens.as_ref().unwrap_or(self.tokens);
+        tokens.get_user().is_ok()
     }
 
     async fn chat(&mut self) -> Result<(Session, RequestSigner), Failure> {
@@ -381,6 +406,7 @@ impl SessionProvider for PlayerSession<'_> {
             .to_owned();
         Ok((
             Session {
+                until: usable_until(&token),
                 xuid,
                 authorization: xodus::api::xbox::get_xsts_auth_header(token),
             },
@@ -428,6 +454,7 @@ impl SessionProvider for PlayerSession<'_> {
             ));
         }
         Ok(Session {
+            until: usable_until(&xsts),
             authorization: xodus::api::xbox::get_xsts_auth_header(xsts),
             xuid,
         })
@@ -499,12 +526,19 @@ pub struct Api<P> {
     pub language: String,
     pub timeout: Duration,
     session: Option<Session>,
+    /// Belongs to `session` when that is one for messages.
+    signer: Option<RequestSigner>,
     /// The first session's Player. A sign-in replaced by another account's
     /// must not continue the first one's list.
     player: Option<String>,
     /// A write may have reached its service.
     write_sent: bool,
+    /// The connections of one command serve the next.
+    keeps: bool,
 }
+
+/// What came back, whatever it says.
+type Answer = (StatusCode, reqwest::header::HeaderMap, String);
 
 impl<P: SessionProvider> Api<P> {
     pub fn new(
@@ -521,9 +555,23 @@ impl<P: SessionProvider> Api<P> {
             language,
             timeout: REQUEST_TIMEOUT,
             session: None,
+            signer: None,
             player: None,
             write_sent: false,
+            keeps: false,
         }
+    }
+
+    /// For many commands over a long time. From now on a read that gets no
+    /// answer soon is tried once more on new connections, and before a message
+    /// the connection for it has to prove that it still works.
+    pub fn keep_connections(&mut self) {
+        self.keeps = true;
+    }
+
+    /// The next command begins, for one that goes on with the same sign-in.
+    pub fn begin(&mut self) {
+        self.write_sent = false;
     }
 
     /// The Player's own XUID, known once a call was answered.
@@ -544,17 +592,42 @@ impl<P: SessionProvider> Api<P> {
     }
 
     async fn session(&mut self) -> Result<&Session, Failure> {
-        if self.session.is_none() {
+        // One for messages is renewed by `may_write`, never by another kind.
+        let is_over = |session: &Session| self.signer.is_none() && !session.is_valid();
+        if self.session.as_ref().is_none_or(is_over) {
             let session = self.provider.mint().await?;
-            let player = self.player.get_or_insert_with(|| session.xuid.clone());
-            if *player != session.xuid {
-                return Err(Failure::new(SIGNED_OUT, "another account signed in"));
-            }
-            self.session = Some(session);
+            self.keep(session, None)?;
         }
         self.session
             .as_ref()
             .ok_or_else(|| Failure::new(SIGN_IN_FAILED, "no session"))
+    }
+
+    fn keep(&mut self, session: Session, signer: Option<RequestSigner>) -> Result<(), Failure> {
+        let player = self.player.get_or_insert_with(|| session.xuid.clone());
+        if *player != session.xuid {
+            return Err(Failure::new(SIGNED_OUT, "another account signed in"));
+        }
+        (self.session, self.signer) = (Some(session), signer);
+        Ok(())
+    }
+
+    fn drop_session(&mut self) {
+        (self.session, self.signer) = (None, None);
+    }
+
+    /// Before a sign-in from an earlier command is used again: that Player may
+    /// have signed out since.
+    pub fn check_player(&mut self) -> Result<(), Failure> {
+        if self.session.is_none() || self.provider.unchanged() {
+            return Ok(());
+        }
+        self.drop_session();
+        Err(if self.provider.signed_in() {
+            Failure::new(SIGN_IN_FAILED, "the stored sign-in cannot be read")
+        } else {
+            Failure::new(SIGNED_OUT, "Player signed out")
+        })
     }
 
     /// The parsed answer, `Null` for an empty one. A 401 earns one new token,
@@ -620,74 +693,147 @@ impl<P: SessionProvider> Api<P> {
         Err(failure)
     }
 
-    /// One proof-bound session for both permission and delivery. A 2xx
-    /// without a message ID is ambiguous, so never retry the POST.
-    pub async fn send_text(&mut self, peer: &str, text: &str) -> Result<(), Failure> {
-        let (session, signer) = self.provider.chat().await?;
-        if session.xuid == peer {
-            return Err(Failure::new(
-                super::social_v2::INVALID_INPUT,
-                "a message to the Player themself",
-            ));
-        }
-        let privacy = format!(
-            "{}/users/me/permission/validate?setting=CommunicateUsingText&target=xuid%28{peer}%29",
-            self.endpoints.privacy
-        );
-        let target = format!(
-            "{}/conversations/users/xuid({peer})",
-            self.endpoints.messages
-        );
-        self.session = Some(session);
+    /// Asks whether the Player may write to `peer`. The one sign-in for this
+    /// and for [`Self::post_text`] is made here, or is the one from the last
+    /// time. A service can refuse that one before its time, so a 401 earns it
+    /// one new sign-in; one that was just made does not get another.
+    pub async fn may_write(&mut self, peer: &str) -> Result<(), Failure> {
+        self.check_player()?;
+        let is_valid = self.session.as_ref().is_some_and(Session::is_valid);
+        let mut is_kept = self.signer.is_some() && is_valid;
         let check = Request {
             what: "chat permission",
-            url: privacy,
+            url: format!(
+                "{}/users/me/permission/validate?setting=CommunicateUsingText&target=xuid%28{peer}%29",
+                self.endpoints.privacy
+            ),
             contract: "1",
             header: Some(("X-RequestedServiceVersion", "1")),
             ..Request::default()
         };
-        let (status, headers, body) = self.exchange_signed(&check, false, Some(&signer)).await?;
-        if !status.is_success() {
-            return Err(refusal(check.what, status, &headers, &body));
+        loop {
+            if !is_kept {
+                self.drop_session();
+                let (session, signer) = self.provider.chat().await?;
+                self.keep(session, Some(signer))?;
+            }
+            if self.player() == Some(peer) {
+                return Err(Failure::new(
+                    super::social_v2::INVALID_INPUT,
+                    "a message to the Player themself",
+                ));
+            }
+            let signer = self.signer.clone();
+            let (status, headers, body) = if self.keeps {
+                // At the same time, so it takes no longer. Any answer will do.
+                let proof = Request {
+                    what: "chat connection",
+                    url: format!(
+                        "{}/conversations/users/xuid({peer})?maxItems=1",
+                        self.endpoints.messages
+                    ),
+                    contract: "1",
+                    ..Request::default()
+                };
+                self.read_kept(&check, Some(&proof), signer.as_ref())
+                    .await?
+            } else {
+                self.exchange_signed(&check, false, signer.as_ref()).await?
+            };
+            if status == StatusCode::UNAUTHORIZED && std::mem::take(&mut is_kept) {
+                continue;
+            }
+            if !status.is_success() {
+                return Err(refusal(check.what, status, &headers, &body));
+            }
+            let answer: Value = serde_json::from_str(&body).unwrap_or_default();
+            if answer["isAllowed"] != true {
+                return Err(Failure::new(FORBIDDEN, "text communication is not allowed"));
+            }
+            return Ok(());
         }
-        if serde_json::from_str::<Value>(&body)
-            .ok()
-            .is_none_or(|v| v["isAllowed"] != true)
-        {
-            return Err(Failure::new(FORBIDDEN, "text communication is not allowed"));
-        }
+    }
+
+    /// Sends one text, after [`Self::may_write`] said yes, and gives its message
+    /// ID. A 2xx without one is ambiguous, so never retry the POST.
+    pub async fn post_text(&mut self, peer: &str, text: &str) -> Result<String, Failure> {
         if !self.provider.unchanged() {
             return Err(Failure::new(SIGNED_OUT, "Player changed"));
         }
         let post = Request {
             what: "send message",
-            url: target,
+            url: format!(
+                "{}/conversations/users/xuid({peer})",
+                self.endpoints.messages
+            ),
             contract: "1",
             body: Some(json!({"parts":[{"contentType":"text","version":0,"text":text}]})),
             ..Request::default()
         };
-        let (status, headers, body) = self.exchange_signed(&post, true, Some(&signer)).await?;
+        let signer = self.signer.clone();
+        let (status, headers, body) = self.exchange_signed(&post, true, signer.as_ref()).await?;
+        if status == StatusCode::UNAUTHORIZED {
+            self.drop_session();
+        }
         if !status.is_success() {
             return Err(refusal(post.what, status, &headers, &body));
         }
-        let value: Value = serde_json::from_str(&body).unwrap_or_default();
-        if !self.provider.unchanged()
-            || !value["error"].is_null()
-            || !value["messageId"].as_str().is_some_and(|id| {
-                !id.trim().is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
-            })
-        {
-            return Err(Failure::new(BAD_RESPONSE, "no confirmed message ID"));
+        let answer: Value = serde_json::from_str(&body).unwrap_or_default();
+        let id = answer["messageId"]
+            .as_str()
+            .map(str::trim)
+            .filter(|id| !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control));
+        match id {
+            Some(id) if self.provider.unchanged() && answer["error"].is_null() => Ok(id.into()),
+            _ => Err(Failure::new(BAD_RESPONSE, "no confirmed message ID")),
         }
-        Ok(())
     }
 
-    async fn exchange(
+    async fn exchange(&mut self, request: &Request, write: bool) -> Result<Answer, Failure> {
+        self.exchange_signed(request, write, None).await
+    }
+
+    /// A read, and `beside` it another one that has to be answered too. If one
+    /// is not, both are tried once more on new connections. HTTP/2 would go on
+    /// using the dead one.
+    async fn read_kept(
         &mut self,
         request: &Request,
-        write: bool,
-    ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), Failure> {
-        self.exchange_signed(request, write, None).await
+        beside: Option<&Request>,
+        signer: Option<&RequestSigner>,
+    ) -> Result<Answer, Failure> {
+        self.session().await?;
+        let mut limit = PROOF.min(self.timeout);
+        loop {
+            let ask = async |request: &Request| {
+                let sending = self.prepare(request, false, signer, limit)?.send();
+                let response = sending
+                    .await
+                    .map_err(|e| Failure::transport(request.what, e))?;
+                read_answer(request.what, response, false).await
+            };
+            let answers = tokio::try_join!(ask(request), async {
+                match beside {
+                    Some(beside) => ask(beside).await.map(drop),
+                    None => Ok(()),
+                }
+            });
+            let failure = match answers {
+                Ok((answer, ())) => return Ok(answer),
+                Err(failure) => failure,
+            };
+            self.renew_connections()?;
+            if limit == self.timeout {
+                return Err(failure);
+            }
+            limit = self.timeout;
+        }
+    }
+
+    fn renew_connections(&mut self) -> Result<(), Failure> {
+        self.write_client = write_client()?;
+        self.client = self.write_client.clone();
+        Ok(())
     }
 
     async fn exchange_signed(
@@ -695,14 +841,44 @@ impl<P: SessionProvider> Api<P> {
         request: &Request,
         write: bool,
         signer: Option<&RequestSigner>,
-    ) -> Result<(StatusCode, reqwest::header::HeaderMap, String), Failure> {
-        let (timeout, language) = (self.timeout, self.language.clone());
-        let client = if write || signer.is_some() {
-            self.write_client.clone()
-        } else {
-            self.client.clone()
+    ) -> Result<Answer, Failure> {
+        if self.keeps && !write {
+            return self.read_kept(request, None, signer).await;
+        }
+        self.session().await?;
+        let sending = self.prepare(request, write, signer, self.timeout)?.send();
+        // Before the await: the command's own time limit can end it there.
+        self.write_sent |= write;
+        let response = match sending.await {
+            Ok(response) => response,
+            Err(e) => {
+                if write && e.is_connect() {
+                    self.write_sent = false;
+                }
+                if self.keeps {
+                    self.renew_connections()?;
+                }
+                return Err(Failure::transport(request.what, e));
+            }
         };
-        let session = self.session().await?;
+        read_answer(request.what, response, write).await
+    }
+
+    /// With the sign-in that is there.
+    fn prepare(
+        &self,
+        request: &Request,
+        write: bool,
+        signer: Option<&RequestSigner>,
+        timeout: Duration,
+    ) -> Result<reqwest::RequestBuilder, Failure> {
+        let client = if write || signer.is_some() {
+            &self.write_client
+        } else {
+            &self.client
+        };
+        let session = self.session.as_ref();
+        let session = session.ok_or_else(|| Failure::new(SIGN_IN_FAILED, "no session"))?;
         let url = request.url.replace("{xuid}", &session.xuid);
         let method = request.method.clone().unwrap_or(match request.body {
             Some(_) => Method::POST,
@@ -745,46 +921,40 @@ impl<P: SessionProvider> Api<P> {
         if let Some((name, value)) = request.header {
             builder = builder.header(name, value);
         }
-        let failed = |e| Failure::transport(request.what, e);
-        let sending = builder
+        Ok(builder
             .timeout(timeout)
             .header("Authorization", &session.authorization)
             .header("Accept", "application/json")
-            .header("Accept-Language", language)
-            .header("MS-CV", correlation_vector())
-            .send();
-        // Before the await: the command's own time limit can end it there.
-        self.write_sent |= write;
-        let response = match sending.await {
-            Ok(response) => response,
-            Err(e) => {
-                if write && e.is_connect() {
-                    self.write_sent = false;
-                }
-                return Err(failed(e));
-            }
-        };
-        let status = response.status();
-        let headers = response.headers().clone();
-        // A body cut short is a dropped connection, not a bad answer.
-        let bytes = match response.bytes().await {
-            Ok(bytes) => bytes,
-            // The status has already said what became of the write.
-            Err(_) if write => Default::default(),
-            Err(e) => {
-                let mut failure = failed(e);
-                if failure.code == BAD_RESPONSE {
-                    failure.code = NETWORK;
-                }
-                return Err(failure);
-            }
-        };
-        Ok((
-            status,
-            headers,
-            String::from_utf8_lossy(&bytes).into_owned(),
-        ))
+            .header("Accept-Language", &self.language)
+            .header("MS-CV", correlation_vector()))
     }
+}
+
+async fn read_answer(
+    what: &str,
+    response: reqwest::Response,
+    write: bool,
+) -> Result<Answer, Failure> {
+    let status = response.status();
+    let headers = response.headers().clone();
+    // A body cut short is a dropped connection, not a bad answer.
+    let bytes = match response.bytes().await {
+        Ok(bytes) => bytes,
+        // The status has already said what became of the write.
+        Err(_) if write => Default::default(),
+        Err(e) => {
+            let mut failure = Failure::transport(what, e);
+            if failure.code == BAD_RESPONSE {
+                failure.code = NETWORK;
+            }
+            return Err(failure);
+        }
+    };
+    Ok((
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    ))
 }
 
 /// The failure for an answer that is not a success.
@@ -836,21 +1006,30 @@ fn throttle_period(body: &str) -> Option<u64> {
         .map(|seconds| seconds.clamp(1, 3600))
 }
 
+impl<'a> Api<PlayerSession<'a>> {
+    /// Another one for the same Player, with a sign-in and connections of its
+    /// own: a message takes the connection that has just proved itself, and no
+    /// read may be faster.
+    pub fn beside(&self) -> Result<Self, Failure> {
+        let provider = PlayerSession {
+            chat_tokens: None,
+            client: self.provider.client.clone(),
+            tokens: self.provider.tokens,
+        };
+        let client = write_client()?;
+        let language = self.language.clone();
+        Ok(Self::new(client.clone(), client, provider, language))
+    }
+}
+
 /// An [`Api`] for the Player `tokens` belongs to.
 pub fn player_api(
     tokens: &TokenManager,
     language: Option<String>,
 ) -> Result<Api<PlayerSession<'_>>, Failure> {
     // Its own client, so that the sign-in calls have a timeout too.
-    let builder = || {
-        reqwest::ClientBuilder::new()
-            .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(CONNECT_TIMEOUT)
-            .timeout(REQUEST_TIMEOUT)
-    };
-    let failed = |e| Failure::new(NETWORK, format!("no HTTP client: {e}"));
-    let client = builder().build().map_err(failed)?;
-    let write_client = no_redirects(builder()).build().map_err(failed)?;
+    let client = built(client_builder())?;
+    let write_client = write_client()?;
     let provider = PlayerSession {
         chat_tokens: None,
         client: client.clone(),
@@ -864,8 +1043,29 @@ pub fn player_api(
     Ok(Api::new(client, write_client, provider, language))
 }
 
+fn client_builder() -> reqwest::ClientBuilder {
+    reqwest::ClientBuilder::new()
+        .user_agent(format!("xodus-cli/{}", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+}
+
+fn built(builder: reqwest::ClientBuilder) -> Result<reqwest::Client, Failure> {
+    builder
+        .build()
+        .map_err(|e| Failure::new(NETWORK, format!("no HTTP client: {e}")))
+}
+
+fn write_client() -> Result<reqwest::Client, Failure> {
+    built(no_redirects(client_builder()))
+}
+
+/// For writes: nothing that goes out on it is sent twice.
 fn no_redirects(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
-    builder.redirect(reqwest::redirect::Policy::none())
+    builder
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .pool_idle_timeout(IDLE_CONNECTION)
 }
 
 /// `ro_RO.UTF-8` as `ro-RO`. Anything that is not a language is `en-US`.
