@@ -41,6 +41,8 @@ struct DisplayClaims {
 #[derive(Debug, Deserialize, Serialize, Clone)]
 struct XuiClaim {
     uhs: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prv: Option<String>,
     gtg: Option<String>,
     xid: Option<String>,
     mgt: Option<String>,
@@ -95,6 +97,25 @@ mod title_claim_tests {
     }
 
     #[test]
+    fn text_needs_its_privilege_and_one_player() {
+        let can_send = |players: serde_json::Value| {
+            let response: XstsResponse = serde_json::from_value(serde_json::json!({
+                "NotAfter": "2030-01-01T00:00:00Z",
+                "Token": "synthetic-token",
+                "DisplayClaims": {"xui": players}
+            }))
+            .expect("user claims are supported");
+            response.can_send_text()
+        };
+        let player = |privileges| serde_json::json!({"uhs": "1", "prv": privileges});
+        assert!(can_send(serde_json::json!([player("185 252 254")])));
+        assert!(!can_send(serde_json::json!([player("185 2520")])));
+        assert!(!can_send(serde_json::json!([{"uhs": "1"}])));
+        assert!(!can_send(serde_json::json!([player("252"), player("252")])));
+        assert!(!can_send(serde_json::json!([])));
+    }
+
+    #[test]
     fn title_claim_remains_optional_for_user_and_device_tokens() {
         let response: XstsResponse = serde_json::from_value(serde_json::json!({
             "NotAfter": "2030-01-01T00:00:00Z",
@@ -112,6 +133,11 @@ impl XstsResponse {
             .xui
             .first()
             .map(|claim| claim.uhs.as_str())
+    }
+
+    pub fn can_send_text(&self) -> bool {
+        matches!(self.display_claims.xui.as_slice(), [user] if user.prv.as_deref()
+            .is_some_and(|p| p.split_ascii_whitespace().any(|id| id == "252")))
     }
 
     pub fn xuid(&self) -> Option<&str> {

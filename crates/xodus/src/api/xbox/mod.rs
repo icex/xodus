@@ -28,8 +28,34 @@ fn claims_wanted() -> bool {
     !std::env::var("XODUS_DEVICE_TOKEN").is_ok_and(|v| v == "0")
 }
 
-/// Authenticate the signed-in user and optional device without a title claim.
-/// Reports authentication failures instead of panicking.
+/// Which step of [`authenticate_user`] or [`crate::auth::authenticate_sisu`]
+/// failed, so a caller can tell an expired sign-in from a dead network. The
+/// messages carry no token.
+#[derive(Debug, thiserror::Error)]
+pub enum UserAuthError {
+    #[error("could not read the sign-in: {0}")]
+    Store(#[from] crate::tokens::store::TokenStoreError),
+    #[error("MSA user token exchange failed: {0}")]
+    Exchange(#[from] crate::api::live::RSTError),
+    /// Microsoft answered the stored sign-in with a fault. The status is the
+    /// `reqstatus` of the answer, when it has one.
+    #[error("MSA returned a fault")]
+    Fault { status: Option<u32> },
+    #[error("{0}")]
+    UnexpectedMsa(&'static str),
+    #[error("Xbox user authentication failed: {0}")]
+    User(#[source] reqwest::Error),
+    #[error("XSTS authorize failed for {relying_party}: {error}")]
+    Xsts {
+        relying_party: String,
+        #[source]
+        error: reqwest::Error,
+    },
+    #[error("SISU failed: {0}")]
+    Sisu(#[from] xal::Error),
+}
+
+/// [`authenticate_user`], with the failure as text.
 pub async fn try_run_with_signer(
     client: &reqwest::Client,
     dev_token: LegacyToken,
@@ -37,6 +63,20 @@ pub async fn try_run_with_signer(
     relying_party: &str,
     signer: Option<&signing::RequestSigner>,
 ) -> Result<XstsResponse, String> {
+    authenticate_user(client, dev_token, legacy, relying_party, signer)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Authenticate the signed-in user and optional device without a title claim.
+/// Reports authentication failures instead of panicking.
+pub async fn authenticate_user(
+    client: &reqwest::Client,
+    dev_token: LegacyToken,
+    legacy: LegacyToken,
+    relying_party: &str,
+    signer: Option<&signing::RequestSigner>,
+) -> Result<XstsResponse, UserAuthError> {
     let outcome = crate::api::live::exchange_user_token(
         client,
         legacy,
@@ -50,31 +90,34 @@ pub async fn try_run_with_signer(
             Some(soap::PolicyReference::token_broker()),
         )],
     )
-    .await
-    .map_err(|e| format!("MSA user token exchange failed: {e}"))?;
+    .await?;
 
     let user_token: Token = match outcome {
-        ExchangeUserTokenOutcome::Fault(_) => return Err("MSA returned a fault".to_string()),
+        ExchangeUserTokenOutcome::Fault(pp) => {
+            return Err(UserAuthError::Fault {
+                status: crate::api::live::fault_status(pp),
+            });
+        }
         ExchangeUserTokenOutcome::Issued(
             soap::BodyContent::RequestSecurityTokenResponseCollection(mut collection),
         ) => {
             if collection.security_tokens.is_empty() {
-                return Err("MSA returned no tokens".to_string());
+                return Err(UserAuthError::UnexpectedMsa("MSA returned no tokens"));
             }
             collection.security_tokens.remove(0).into()
         }
         ExchangeUserTokenOutcome::Issued(soap::BodyContent::RequestSecurityTokenResponse(t)) => {
             (*t).into()
         }
-        _ => return Err("unexpected MSA response".to_string()),
+        _ => return Err(UserAuthError::UnexpectedMsa("unexpected MSA response")),
     };
     let Token::Compact(user_token) = user_token else {
-        return Err("unsupported MSA token form".to_string());
+        return Err(UserAuthError::UnexpectedMsa("unsupported MSA token form"));
     };
 
     let resp = authenticate_xbox_user(client, user_token, signer)
         .await
-        .map_err(|e| format!("Xbox user authentication failed: {e}"))?;
+        .map_err(UserAuthError::User)?;
 
     // This generic flow has no title metadata, so it can only attach the
     // user's own device claim. Title-specific callers authenticate separately.
@@ -98,7 +141,10 @@ pub async fn try_run_with_signer(
         signer,
     )
     .await
-    .map_err(|e| format!("XSTS authorize failed for {relying_party}: {e}"))
+    .map_err(|error| UserAuthError::Xsts {
+        relying_party: relying_party.to_string(),
+        error,
+    })
 }
 
 pub async fn run_with_signer(

@@ -2,6 +2,13 @@
 pub enum RSTError {
     #[error("Error making a request {0:?}")]
     Request(#[from] reqwest::Error),
+    /// An error status without a SOAP answer, such as an outage or a throttle.
+    /// `retry_after` is the header as it was sent.
+    #[error("The Microsoft account service answered HTTP {status}")]
+    Status {
+        status: u16,
+        retry_after: Option<String>,
+    },
     #[error("Error serializing request {0:?}")]
     Serialization(#[from] quick_xml::SeError),
     #[error("Error deserializing response {0:?}")]

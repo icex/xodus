@@ -106,6 +106,24 @@ enum SubCommand {
         #[command(subcommand)]
         action: PresenceAction,
     },
+    #[command(
+        about = "Friends, player search, requests, profile cards and chats as JSON; targets are read from stdin"
+    )]
+    Social {
+        #[command(subcommand)]
+        action: commands::social_v2::Action,
+        #[arg(
+            long,
+            global = true,
+            help = "Language for presence and title names, such as en-US (default: the session's locale)"
+        )]
+        language: Option<String>,
+    },
+    #[command(about = "Read a title's achievements, or report new unlocks while it runs")]
+    Achievements {
+        #[command(subcommand)]
+        action: AchievementsAction,
+    },
     #[command(about = "Report the available version for an installed MSIXVC package")]
     Update {
         #[arg(help = "ContentId from the installed package header")]
@@ -228,6 +246,55 @@ enum PresenceAction {
 }
 
 #[derive(Subcommand)]
+enum AchievementsAction {
+    #[command(about = "List the title's achievements and the account's progress")]
+    List {
+        #[arg(long, default_value_t = false, help = "Emit JSON")]
+        json: bool,
+        #[arg(long, help = "Decimal TitleId", value_parser = clap::value_parser!(u32).range(1..))]
+        title_id: u32,
+        #[arg(
+            long,
+            help = "Language for names, such as en-US (default: the session's locale)"
+        )]
+        language: Option<String>,
+    },
+    #[command(about = "Take a baseline, then report each new unlock until stdin closes or SIGTERM")]
+    Watch {
+        #[arg(long, default_value_t = false, help = "Emit JSON lines")]
+        json: bool,
+        #[arg(long, help = "Decimal TitleId", value_parser = clap::value_parser!(u32).range(1..))]
+        title_id: u32,
+        #[arg(
+            long,
+            default_value_t = 60,
+            help = "Seconds between reads",
+            value_parser = clap::value_parser!(u64).range(30..=3600)
+        )]
+        interval: u64,
+        #[arg(
+            long,
+            help = "Language for names, such as en-US (default: the session's locale)"
+        )]
+        language: Option<String>,
+    },
+}
+
+/// The social and achievements commands promise a machine-readable outcome even
+/// for what goes wrong before they start.
+fn social_shape(command: &SubCommand) -> Option<commands::social::Shape> {
+    use commands::social::Shape;
+    match command {
+        SubCommand::Social { action, .. } => Some(action.shape()),
+        SubCommand::Achievements { action } => Some(match action {
+            AchievementsAction::List { json, .. } => Shape::document("achievements", *json),
+            AchievementsAction::Watch { json, .. } => Shape::events("achievements", *json),
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Subcommand)]
 enum XvdKeyAction {
     #[command(about = "Whether the key is stored and usable (the default)")]
     Status {
@@ -317,10 +384,19 @@ async fn main() -> ExitCode {
         };
     }
 
-    xodus::secrets::init_secrets().expect("Unable to initialize credentials");
+    let social = social_shape(&args.command);
+    if let Err(error) = xodus::secrets::init_secrets() {
+        match social {
+            Some(shape) => return shape.no_sign_in(&format!("no credential store: {error}")),
+            None => panic!("Unable to initialize credentials: {error:?}"),
+        }
+    }
     let profile_root = match xodus::profiles::root() {
         Ok(root) => root,
         Err(e) => {
+            if let Some(shape) = social {
+                return shape.no_sign_in(&format!("account profiles: {e}"));
+            }
             eprintln!("Account profiles: {e}");
             return ExitCode::FAILURE;
         }
@@ -339,6 +415,9 @@ async fn main() -> ExitCode {
     let tokens = match commands::profiles::manager(&profile_root, profile.as_deref()) {
         Ok(tokens) => tokens,
         Err(e) => {
+            if let Some(shape) = social {
+                return shape.no_sign_in(&format!("account profile: {e}"));
+            }
             eprintln!("Account profile: {e}");
             return ExitCode::FAILURE;
         }
@@ -355,10 +434,16 @@ async fn main() -> ExitCode {
     // force provisioning (network + keychain access) just to run them. This
     // matters in practice: on a session with no usable secret-service
     // keychain, provisioning fails outright, which previously meant even
-    // these fully offline commands were unusable.
+    // these fully offline commands were unusable. The social and achievements
+    // commands do it themselves, once they know there is a signed-in user, so
+    // that a failure is reported in their own protocol.
     let needs_device_credentials = !matches!(
         args.command,
-        SubCommand::Clep { .. } | SubCommand::SpLicense { .. } | SubCommand::Logout { .. }
+        SubCommand::Clep { .. }
+            | SubCommand::SpLicense { .. }
+            | SubCommand::Logout { .. }
+            | SubCommand::Social { .. }
+            | SubCommand::Achievements { .. }
     );
     if needs_device_credentials {
         if let Err(error) = xodus::tokens::device::ensure_device_credentials(&client, &tokens).await
@@ -499,6 +584,22 @@ async fn main() -> ExitCode {
                 }
             }
         }
+        SubCommand::Social { action, language } => {
+            commands::social_v2::run(&tokens, action, language).await
+        }
+        SubCommand::Achievements { action } => match action {
+            AchievementsAction::List {
+                json,
+                title_id,
+                language,
+            } => commands::achievements::list(&tokens, json, title_id, language).await,
+            AchievementsAction::Watch {
+                json,
+                title_id,
+                interval,
+                language,
+            } => commands::achievements::watch(&tokens, json, title_id, interval, language).await,
+        },
         SubCommand::Update { content_id, json } => {
             match package::get_packages(&client, &tokens, content_id.clone()).await {
                 Ok(package) => match package::available_version(&package) {

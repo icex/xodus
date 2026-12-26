@@ -15,16 +15,16 @@ const SECRET: &str = "eyJTESTSECRETTOKENaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const XUID: &str = "2535400000000001";
 
 #[derive(Clone, Debug)]
-struct Seen {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: String,
-    at: Instant,
+pub(crate) struct Seen {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: String,
+    pub(crate) at: Instant,
 }
 
 #[derive(Clone)]
-enum Reply {
+pub(crate) enum Reply {
     Status(u16, Vec<(&'static str, String)>, String),
     /// Read the request, then hang up without answering.
     HangUp,
@@ -43,10 +43,10 @@ fn status(code: u16) -> Reply {
     Reply::Status(code, Vec::new(), String::new())
 }
 
-type Script = Arc<dyn Fn(&Seen, usize) -> Reply + Send + Sync>;
+pub(crate) type Script = Arc<dyn Fn(&Seen, usize) -> Reply + Send + Sync>;
 
-struct Server {
-    base: String,
+pub(crate) struct Server {
+    pub(crate) base: String,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
@@ -65,7 +65,7 @@ impl Server {
         .await
     }
 
-    async fn with_script(script: Script) -> Server {
+    pub(crate) async fn with_script(script: Script) -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -87,7 +87,7 @@ impl Server {
         Server { base, seen }
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 
