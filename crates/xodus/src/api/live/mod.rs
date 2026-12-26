@@ -333,6 +333,7 @@ mod test {
     }
 
     #[tokio::test]
+    #[ignore = "uses this computer's keyring and signs in"]
     async fn test_get_xbox_live_dev_token() {
         let client = reqwest::Client::new();
 
