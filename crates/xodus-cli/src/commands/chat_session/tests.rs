@@ -449,13 +449,15 @@ async fn it_ends_at_once_when_nothing_is_to_be_sent() {
         if has_message {
             chat.write(2, "not begun");
             chat.stop.take().unwrap().send(()).unwrap();
-            assert_eq!(chat.answer().await["outcome"], "not-done");
         }
         let since = Instant::now();
         let (rest, ended) = chat.close().await;
         ended.unwrap();
         assert!(since.elapsed() < Duration::from_secs(2));
-        assert!(rest.is_empty() && posts(&server).is_empty());
+        assert!(posts(&server).is_empty());
+        // The end can come before the line is read. Then it has no answer.
+        assert!(rest.len() <= usize::from(has_message));
+        assert!(rest.iter().all(|answer| answer["outcome"] == "not-done"));
     }
 }
 
