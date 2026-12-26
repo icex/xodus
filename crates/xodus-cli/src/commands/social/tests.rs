@@ -457,4 +457,6 @@ fn the_capabilities_are_advertised() {
     let capabilities = crate::commands::profiles::CAPABILITIES;
     assert!(capabilities.contains(&"achievements-v1"));
     assert!(capabilities.contains(&"social-v2"));
+    assert!(capabilities.contains(&"social-search-v1"));
+    assert!(capabilities.contains(&"add-friend-v1"));
 }

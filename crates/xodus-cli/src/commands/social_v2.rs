@@ -1,13 +1,17 @@
 //! `social`: friends, friend requests, profile cards and chats of the Player
-//! `--profile` selects. The capability is `social-v2`.
+//! `--profile` selects. The capability is `social-v2`, with one of its own for
+//! `search` (`social-search-v1`), `add-friend` (`add-friend-v1`) and
+//! `send-message` (`send-message-v1`).
 //!
 //!   social friends          the friends list and the number of open requests
+//!   social search           players whose name fits a text      needs a query
 //!   social requests         the friend requests the Player received
 //!   social person           one person, with recent games       needs a person
 //!   social parties          the parties the Player is in
 //!   social party-invites    the party invites waiting for the Player
 //!   social conversations    the chats, without their messages
 //!   social conversation     one chat, a page at a time         needs a person
+//!   social add-friend       send a friend request              needs a person
 //!   social accept           accept a friend request            needs a person
 //!   social decline          decline a friend request           needs a person
 //!   social remove-friend    end a friendship                   needs a person
@@ -22,6 +26,7 @@
 //! every user of the machine can see those:
 //!
 //!   a person    {"xuid":"2500000000000002"}
+//!   a query     {"query":"Quiet Maple"}
 //!   a text      {"xuid":"2500000000000002","text":"Hello"}
 //!   a chat      {"xuid":"2500000000000002","next":"<from the page before>"}
 //!   a message   {"conversation_id":"c0000000-...","message_id":"1200000000000000002"}
@@ -35,16 +40,19 @@
 //!
 //!   {"schema":1,"command":"social accept","status":"ok"}
 //!
-//! once the service took it. Read again to show what came of it. Accept,
-//! decline and remove-friend first look at that person once more, because the
-//! service has one call for accepting and asking, and one for declining and
-//! removing. If the request or the friendship is no longer there, they do
-//! nothing and answer, with exit status 0,
+//! once the service took it. Read again to show what came of it. Add-friend,
+//! accept, decline and remove-friend first look at that person once more,
+//! because the service has one call for accepting and asking, and one for
+//! declining and removing. If the request or the friendship is no longer there,
+//! they do nothing and answer, with exit status 0,
 //!
 //!   {"schema":1,"command":"social accept","status":"changed","person":{...}}
 //!
 //! with the person as it is now, without presence. `person` is missing when
-//! the service no longer gives one.
+//! the service no longer gives one. Add-friend answers the same about somebody
+//! who is a friend, has a request from the Player or for the Player, or is
+//! blocked. After its `ok` the two may be friends at once, if the other person
+//! asked at that moment.
 //!
 //! # Failures
 //!
@@ -95,6 +103,8 @@ const INPUT_MAX: u64 = 16 * 1024;
 pub enum Action {
     #[command(about = "The friends list and the number of open requests")]
     Friends,
+    #[command(about = "Players whose name fits a text")]
+    Search,
     #[command(about = "The friend requests received")]
     Requests,
     #[command(about = "One person's card with recent games")]
@@ -107,6 +117,8 @@ pub enum Action {
     Conversations,
     #[command(about = "One chat, a page at a time")]
     Conversation,
+    #[command(about = "Send a friend request")]
+    AddFriend,
     #[command(about = "Accept a friend request")]
     Accept,
     #[command(about = "Decline a friend request")]
@@ -131,12 +143,14 @@ impl Action {
     fn name(self) -> &'static str {
         match self {
             Self::Friends => "social friends",
+            Self::Search => "social search",
             Self::Requests => "social requests",
             Self::Person => "social person",
             Self::Parties => "social parties",
             Self::PartyInvites => "social party-invites",
             Self::Conversations => "social conversations",
             Self::Conversation => "social conversation",
+            Self::AddFriend => "social add-friend",
             Self::Accept => "social accept",
             Self::Decline => "social decline",
             Self::RemoveFriend => "social remove-friend",
@@ -161,7 +175,7 @@ impl Action {
     }
 
     fn writes(self) -> bool {
-        self.reads_stdin() && !matches!(self, Self::Person | Self::Conversation)
+        self.reads_stdin() && !matches!(self, Self::Search | Self::Person | Self::Conversation)
     }
 
     pub fn shape(self) -> Shape {
@@ -211,6 +225,7 @@ async fn dispatch<P: SessionProvider>(
 ) -> Result<Map<String, Value>, Failure> {
     match action {
         Action::Friends => people::friends(api).await,
+        Action::Search => people::search(api, input).await,
         Action::Requests => people::requests(api).await,
         Action::Person => people::card(api, target(input)?).await,
         Action::Parties => people::parties(api).await,
@@ -219,7 +234,8 @@ async fn dispatch<P: SessionProvider>(
         Action::Conversation => messages::conversation(api, input).await,
         Action::SendMessage => messages::send_message(api, input).await,
         Action::MarkRead => messages::mark_read(api, input).await,
-        Action::Accept
+        Action::AddFriend
+        | Action::Accept
         | Action::Decline
         | Action::RemoveFriend
         | Action::Favorite

@@ -107,7 +107,7 @@ enum SubCommand {
         action: PresenceAction,
     },
     #[command(
-        about = "Friends, requests, profile cards and chats as JSON; targets are read from stdin"
+        about = "Friends, player search, requests, profile cards and chats as JSON; targets are read from stdin"
     )]
     Social {
         #[command(subcommand)]

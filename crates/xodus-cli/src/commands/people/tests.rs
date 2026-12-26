@@ -132,6 +132,97 @@ async fn a_full_friends_list_is_given_whole() {
 }
 
 #[tokio::test]
+async fn a_search_keeps_the_order_and_leaves_out_the_player() {
+    let mut found = full();
+    // What a search does not ask for.
+    for name in ["presenceState", "presenceText", "presenceDetails"] {
+        found[name] = Value::Null;
+    }
+    found.as_object_mut().unwrap().remove("multiplayerSummary");
+    let server = answering(json!({"people": [
+        {"xuid": "2500000000000009", "gamertag": "Zed", "isFriend": false},
+        {"xuid": XUID, "gamertag": "Me"},
+        {"gamertag": "No ID"},
+        found,
+        {"xuid": "2500000000000003", "gamertag": "Alder"},
+    ], "recommendationSummary": null}))
+    .await;
+    let input = json!({"query": "Quiet Maple"});
+    let answer = run(&server, Action::Search, input).await.unwrap();
+    let mut expected = full_answer();
+    for name in ["state", "presence", "title", "in_party", "party"] {
+        expected.as_object_mut().unwrap().remove(name);
+    }
+    assert_eq!(
+        answer,
+        json!({"schema": 1, "command": "social search", "status": "ok", "partial": false,
+            "people": [
+                {"xuid": "2500000000000009", "gamertag": "Zed", "plain_gamertag": "Zed",
+                 "friend": false},
+                expected,
+                {"xuid": "2500000000000003", "gamertag": "Alder", "plain_gamertag": "Alder"}]})
+    );
+    let seen = server.seen();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].method, "GET");
+    assert_eq!(
+        seen[0].path,
+        "/people/users/me/people/search/decoration/detail,preferredColor?q=Quiet%20Maple&maxItems=20"
+    );
+    assert_eq!(seen[0].headers["x-xbl-contract-version"], "7");
+}
+
+#[tokio::test]
+async fn any_text_is_only_the_value_of_the_query() {
+    let longest = "ü".repeat(64);
+    for (query, sent) in [
+        ("a&maxItems=99", "a&maxItems=99"),
+        ("QuietMaple#204", "QuietMaple#204"),
+        ("../a/b?c=d;e", "../a/b?c=d;e"),
+        ("100%25+1", "100%25+1"),
+        ("{xuid}", "{xuid}"),
+        ("Jörg Müßig 木", "Jörg Müßig 木"),
+        ("\"\\ '<>", "\"\\ '<>"),
+        ("\t  Quiet Maple \n", "Quiet Maple"),
+        (&longest, &longest),
+    ] {
+        let server = answering(json!({"people": []})).await;
+        let input = json!({"query": query});
+        let answer = run(&server, Action::Search, input).await.unwrap();
+        assert_eq!(answer["people"], json!([]));
+        let seen = server.seen();
+        assert_eq!(seen.len(), 1);
+        let url = reqwest::Url::parse(&format!("http://service{}", seen[0].path)).unwrap();
+        assert_eq!(
+            url.path(),
+            "/people/users/me/people/search/decoration/detail,preferredColor"
+        );
+        let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+        assert_eq!(
+            pairs,
+            [
+                ("q".to_string(), sent.to_string()),
+                ("maxItems".into(), "20".into())
+            ]
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_search_gives_twenty_people_at_most_and_can_be_partial() {
+    let mut people = vec![json!({"xuid": XUID})];
+    people.extend((0..30).map(|n| json!({"xuid": format!("25000000000000{n:02}")})));
+    let headers = vec![("x-xbl-servicedefault", "people".to_string())];
+    let reply = Reply::Status(200, headers, json!({"people": people}).to_string());
+    let server = server(move |_| reply.clone()).await;
+    let answer = run(&server, Action::Search, stdin()).await.unwrap();
+    assert_eq!(answer["partial"], true);
+    let people = answer["people"].as_array().unwrap();
+    assert_eq!(people.len(), 20);
+    assert_eq!(people[19]["xuid"], "2500000000000019");
+}
+
+#[tokio::test]
 async fn requests_have_the_same_people() {
     let server = answering(json!({"people": [
         {"xuid": FRIEND, "uniqueModernGamertag": "RedKite#77", "isFriend": false,
@@ -354,7 +445,14 @@ async fn each_write_is_the_right_request() {
     let one = json!({"xuid": FRIEND}).to_string();
     let list = json!({"xuids": [FRIEND]}).to_string();
     for (action, method, path, contract, body) in [
-        (Action::Accept, "PUT", friendship, "3", String::new()),
+        (
+            Action::Accept,
+            "PUT",
+            friendship.clone(),
+            "3",
+            String::new(),
+        ),
+        (Action::AddFriend, "PUT", friendship, "3", String::new()),
         (Action::Decline, "DELETE", end.clone(), "3", String::new()),
         (Action::RemoveFriend, "DELETE", end, "3", String::new()),
         (Action::Favorite, "POST", favorite("add"), "3", list.clone()),
@@ -415,6 +513,89 @@ async fn a_changed_state_stops_accept_decline_and_remove() {
     assert_eq!(server.seen().len(), 1);
 }
 
+/// `fitting` for a new friend, with one field changed.
+fn stranger(change: impl Fn(&mut Value)) -> Value {
+    let mut answer = fitting(Action::AddFriend);
+    change(&mut answer["people"][0]);
+    answer
+}
+
+#[tokio::test]
+async fn nobody_is_asked_who_is_a_friend_has_a_request_or_is_blocked() {
+    for (body, name) in [
+        (stranger(|p| p["isFriend"] = true.into()), "friend"),
+        (
+            stranger(|p| p["isFriendRequestReceived"] = true.into()),
+            "request_received",
+        ),
+        (
+            stranger(|p| p["isFriendRequestSent"] = true.into()),
+            "request_sent",
+        ),
+        (
+            stranger(|p| p["detail"]["blocked"] = true.into()),
+            "blocked",
+        ),
+    ] {
+        let server = answering(body).await;
+        let answer = run(&server, Action::AddFriend, stdin()).await.unwrap();
+        let mut person = json!({"xuid": FRIEND, "friend": false, "request_received": false,
+            "request_sent": false, "blocked": false});
+        person[name] = true.into();
+        assert_eq!(
+            answer,
+            json!({"schema": 1, "command": "social add-friend", "status": "changed",
+                "person": person})
+        );
+        assert_eq!(server.seen().len(), 1);
+        assert!(server.seen().iter().all(is_look_up));
+    }
+    let server = answering(json!({"people": []})).await;
+    let answer = run(&server, Action::AddFriend, stdin()).await.unwrap();
+    assert_eq!(
+        answer,
+        json!({"schema": 1, "command": "social add-friend", "status": "changed"})
+    );
+    assert_eq!(server.seen().len(), 1);
+}
+
+#[tokio::test]
+async fn nobody_is_asked_while_one_of_the_four_is_not_known() {
+    for body in [
+        stranger(|p| p["isFriend"] = Value::Null),
+        stranger(|p| p["isFriendRequestReceived"] = Value::Null),
+        stranger(|p| p["isFriendRequestSent"] = Value::Null),
+        stranger(|p| p["detail"] = Value::Null),
+    ] {
+        let server = answering(body).await;
+        let failure = run(&server, Action::AddFriend, stdin()).await.unwrap_err();
+        assert_eq!(
+            (failure.code, failure.outcome),
+            ("bad-response", Some("not-done"))
+        );
+        assert!(!failure.detail.contains(FRIEND));
+        assert_eq!(server.seen().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn the_player_is_never_asked() {
+    // Whatever the service says about them, and also when it says nothing.
+    let mut own = fitting(Action::AddFriend);
+    own["people"][0]["xuid"] = XUID.into();
+    for body in [own, json!({"people": []})] {
+        let server = answering(body).await;
+        let input = json!({"xuid": XUID});
+        let failure = run(&server, Action::AddFriend, input).await.unwrap_err();
+        assert_eq!(
+            (failure.code, failure.outcome),
+            ("invalid-input", Some("not-done"))
+        );
+        assert!(!failure.detail.contains(XUID));
+        assert!(server.seen().iter().all(is_look_up));
+    }
+}
+
 #[tokio::test]
 async fn a_state_that_is_not_certain_stops_them_too() {
     let lacking = json!({"people": [{"xuid": FRIEND, "isFriendRequestReceived": true}]});
@@ -459,6 +640,7 @@ async fn known_refusals_have_names_and_others_stay_general() {
     ] {
         let body = json!({"code": number, "description": "x", "source": "y"}).to_string();
         assert_eq!(refused(Action::Accept, 400, body.clone()).await, name);
+        assert_eq!(refused(Action::AddFriend, 400, body.clone()).await, name);
         assert_eq!(refused(Action::Favorite, 403, body.clone()).await, name);
         // Another service's numbers mean something else.
         assert_eq!(refused(Action::Block, 403, body.clone()).await, "forbidden");

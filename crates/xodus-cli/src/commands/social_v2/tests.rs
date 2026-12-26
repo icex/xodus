@@ -14,7 +14,8 @@ pub(crate) const FRIEND: &str = "2500000000000002";
 pub(crate) const CHAT: &str = "c0000000-0000-0000-0000-000000000001";
 const LONG: Duration = Duration::from_secs(20);
 
-const WRITES: [Action; 8] = [
+const WRITES: [Action; 9] = [
+    Action::AddFriend,
     Action::Accept,
     Action::Decline,
     Action::RemoveFriend,
@@ -24,8 +25,9 @@ const WRITES: [Action; 8] = [
     Action::Unblock,
     Action::MarkRead,
 ];
-const READS: [Action; 7] = [
+const READS: [Action; 8] = [
     Action::Friends,
+    Action::Search,
     Action::Requests,
     Action::Person,
     Action::Parties,
@@ -36,7 +38,7 @@ const READS: [Action; 7] = [
 
 /// Good input for any command.
 pub(crate) fn stdin() -> Value {
-    json!({"xuid": FRIEND, "text":"private text", "conversation_id": CHAT, "message_id": "1200000000000000002"})
+    json!({"xuid": FRIEND, "query": "private query", "text":"private text", "conversation_id": CHAT, "message_id": "1200000000000000002"})
 }
 
 pub(crate) async fn run(server: &Server, action: Action, input: Value) -> Result<Value, Failure> {
@@ -57,7 +59,8 @@ async fn run_for(
 /// The person as `action` needs them to be.
 pub(crate) fn fitting(action: Action) -> Value {
     json!({"people": [{"xuid": FRIEND, "isFriend": action == Action::RemoveFriend,
-        "isFriendRequestReceived": action != Action::RemoveFriend}]})
+        "isFriendRequestReceived": !matches!(action, Action::RemoveFriend | Action::AddFriend),
+        "isFriendRequestSent": false, "detail": {"blocked": false}}]})
 }
 
 pub(crate) fn is_look_up(seen: &Seen) -> bool {
@@ -90,6 +93,8 @@ fn is_clean(text: &str) -> bool {
         CHAT,
         SECRET,
         "private text",
+        "private query",
+        "private%20query",
         "1200000000000000002",
     ]
     .iter()
@@ -285,6 +290,26 @@ async fn bad_input_reaches_no_service_and_is_not_repeated() {
     let next = json!({"xuid": FRIEND, "next": 3});
     let failure = run(&server, Action::Conversation, next).await.unwrap_err();
     assert_eq!(failure.code, INVALID_INPUT);
+
+    let long = "ü".repeat(65);
+    let bad_queries = [
+        json!(null),
+        json!(7),
+        json!(["private query"]),
+        json!(""),
+        json!(" \t\n "),
+        json!("private\nquery"),
+        json!("private query\u{0}"),
+        json!("private query\u{85}x"),
+        json!(long),
+    ];
+    for query in bad_queries {
+        let input = json!({"query": query});
+        let failure = run(&server, Action::Search, input).await.unwrap_err();
+        assert_eq!(failure.code, INVALID_INPUT, "{query}");
+        assert_eq!(failure.outcome, None);
+        assert!(is_clean(&failure.detail) && !failure.detail.contains('ü'));
+    }
 
     for text in ["", "\n", FRIEND, "{\"xuid\":\n\"2500000000000002\"}"] {
         let mut api = api(&server.base, Fake::new());

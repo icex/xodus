@@ -23,8 +23,20 @@
 //! `unknown`. `partial` means that a service behind this one failed and some
 //! fields may be wrong, such as somebody shown as offline.
 //!
-//! `social requests` is the same with `requests` for `friends`, and without
-//! `online` and `requests_received`:
+//! `social search`, at most 20 people in the service's order, without the
+//! Player:
+//!
+//!   {"schema":1,"command":"social search","status":"ok","partial":false,
+//!    "people":[{"xuid":"2500000000000002","gamertag":"QuietMaple#204",
+//!    "friend":false,"gamerscore":12345}]}
+//!
+//! The query is trimmed and has up to 64 characters, none of them a control
+//! character. The people have the fields of a friend, but the service is not
+//! asked for presence here: no `state`, `title` or `party`. A missing `friend`
+//! is not a no; `social person` tells.
+//!
+//! `social requests` is the same as `social friends` with `requests` for
+//! `friends`, and without `online` and `requests_received`:
 //!
 //!   {"schema":1,"command":"social requests","status":"ok","total":1,"partial":false,
 //!    "refresh_after":60,"requests":[{"xuid":"2500000000000003",
@@ -75,12 +87,15 @@ use reqwest::Method;
 use serde_json::{Map, Value, json};
 
 use super::social::{
-    Api, BAD_RESPONSE, Failure, Request, SessionProvider, UNAVAILABLE, is_xuid, picture, text,
+    Api, BAD_RESPONSE, Failure, Request, SessionProvider, UNAVAILABLE, is_xuid, picture,
+    query_escape, text,
 };
-use super::social_v2::{Action, NOT_FOUND};
+use super::social_v2::{Action, INVALID_INPUT, NOT_FOUND};
 
 const REFRESH: u64 = 60;
 const RECENT_GAMES: usize = 5;
+const SEARCH_RESULTS: usize = 20;
+const QUERY_MAX: usize = 64;
 const PEOPLE: &str = "7";
 const SOCIAL: &str = "3";
 
@@ -260,14 +275,18 @@ fn sort(friends: &mut [Value]) {
     });
 }
 
-fn persons(answer: &Value) -> Vec<Value> {
-    let mut found: Vec<Value> = answer["people"]
+/// The people of an answer, in its order.
+fn in_order(answer: &Value) -> impl Iterator<Item = Value> {
+    answer["people"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(person)
         .map(Value::from)
-        .collect();
+}
+
+fn persons(answer: &Value) -> Vec<Value> {
+    let mut found: Vec<Value> = in_order(answer).collect();
     sort(&mut found);
     found
 }
@@ -291,6 +310,29 @@ pub async fn friends<P: SessionProvider>(api: &mut Api<P>) -> Result<Map<String,
         ("partial", Some(partial.into())),
         ("refresh_after", Some(REFRESH.into())),
         ("friends", Some(friends.into())),
+    ]))
+}
+
+pub async fn search<P: SessionProvider>(
+    api: &mut Api<P>,
+    input: &Value,
+) -> Result<Map<String, Value>, Failure> {
+    let query = text(&input["query"])
+        .filter(|query| query.chars().count() <= QUERY_MAX && !query.chars().any(char::is_control))
+        .ok_or_else(|| Failure::new(INVALID_INPUT, "stdin: no usable query"))?;
+    // Other clients found that a search refuses any further decoration.
+    let path = format!(
+        "search/decoration/detail,preferredColor?q={}&maxItems={SEARCH_RESULTS}",
+        query_escape(query)
+    );
+    let (answer, partial) = ask(api, "search", &path).await?;
+    let people: Vec<Value> = in_order(&answer)
+        .filter(|found| found["xuid"].as_str() != api.player())
+        .take(SEARCH_RESULTS)
+        .collect();
+    Ok(present([
+        ("partial", Some(partial.into())),
+        ("people", Some(people.into())),
     ]))
 }
 
@@ -580,13 +622,21 @@ pub async fn party_invites<P: SessionProvider>(
 }
 
 /// Whether the person is still what the button was for. A field that is
-/// missing or may be a default is no answer: a wrong guess ends a friendship.
+/// missing or may be a default is no answer: a wrong guess ends a friendship, or
+/// asks somebody the Player blocked.
 async fn still_fits<P: SessionProvider>(
     api: &mut Api<P>,
     action: Action,
     xuid: &str,
 ) -> Result<Result<(), Option<Value>>, Failure> {
     let (raw, partial) = look_up(api, xuid, "detail").await?;
+    // The Player's own ID is known only after a call.
+    if action == Action::AddFriend && Some(xuid) == api.player() {
+        return Err(Failure::new(
+            INVALID_INPUT,
+            "a friend request to the Player themself",
+        ));
+    }
     // Also when they are not in the answer at all.
     if partial {
         return Err(Failure::new(
@@ -597,16 +647,22 @@ async fn still_fits<P: SessionProvider>(
     let Some(raw) = raw else {
         return Ok(Err(None));
     };
-    let flag = |name: &str| {
-        raw[name]
+    let flag = |of: &Value, name: &str| {
+        of[name]
             .as_bool()
             .ok_or_else(|| Failure::new(BAD_RESPONSE, format!("person: no {name}")))
     };
-    let (friend, asked) = (flag("isFriend")?, flag("isFriendRequestReceived")?);
-    let fits = if action == Action::RemoveFriend {
-        friend
-    } else {
-        asked && !friend
+    let friend = flag(&raw, "isFriend")?;
+    let asked = flag(&raw, "isFriendRequestReceived")?;
+    let fits = match action {
+        Action::RemoveFriend => friend,
+        Action::AddFriend => {
+            !(friend
+                || asked
+                || flag(&raw, "isFriendRequestSent")?
+                || flag(&raw["detail"], "blocked")?)
+        }
+        _ => asked && !friend,
     };
     Ok(if fits {
         Ok(())
@@ -623,7 +679,7 @@ pub async fn write<P: SessionProvider>(
 ) -> Result<Map<String, Value>, Failure> {
     if matches!(
         action,
-        Action::Accept | Action::Decline | Action::RemoveFriend
+        Action::AddFriend | Action::Accept | Action::Decline | Action::RemoveFriend
     ) && let Err(person) = still_fits(api, action, xuid).await?
     {
         return Ok(present([
@@ -643,7 +699,9 @@ pub async fn write<P: SessionProvider>(
     };
     let never = format!("{}/users/me/people/never", api.endpoints.privacy);
     let (what, method, url, contract, body) = match action {
+        // One call: it accepts a request that waits, and asks without one.
         Action::Accept => ("accept", Method::PUT, friendship, SOCIAL, None),
+        Action::AddFriend => ("add friend", Method::PUT, friendship, SOCIAL, None),
         Action::Decline | Action::RemoveFriend => (
             "end",
             Method::DELETE,
