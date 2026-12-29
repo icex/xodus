@@ -1609,8 +1609,11 @@ impl XvdFile {
             let to_write = if let Some(crypto) = &crypto {
                 self.decrypt_page(&mut page, absolute_page, crypto)?;
                 to_write
-            } else if sfile.keep_encrypted {
-                // Decryption needs full 4k blocks
+            } else if sfile.keep_encrypted && !decrypt_all {
+                // Kept for a later mount, and decryption needs full 4k blocks.
+                // A mounted image ends where the file does: also one from a
+                // section that was never encrypted, whose signature a tail of
+                // zeros would break.
                 PAGE_SIZE
             } else {
                 to_write
@@ -1877,6 +1880,42 @@ mod tests {
         xvd.hashes.units[index] = 400;
         xvd.encrypted_section_infos[0].header_id = XvcRegionId::Other(18);
         assert!(!xvd.accepts_installed_page(&file, 0, key, clear));
+    }
+
+    /// A program is installed in whole pages. What the game is given of it has
+    /// to end where the file ends: the signature of a program covers all bytes
+    /// behind its certificates, so zeros there make it a changed file.
+    #[tokio::test]
+    async fn a_mounted_image_from_a_plain_section_has_no_padding() {
+        let package = package();
+        let xvd = parse_verified(&package.bytes).await.unwrap();
+        let (mut file, expected) = sample_file(&package);
+        file.keep_encrypted = true;
+
+        let mut installed = Vec::new();
+        xvd.extract_file(
+            &mut Cursor::new(&package.bytes),
+            &mut installed,
+            &file,
+            [0; 32],
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed.len(), 4 * PAGE_SIZE);
+
+        let mut mounted = Vec::new();
+        xvd.mount_mem_fd(
+            &mut installed.as_slice(),
+            &mut mounted,
+            &file,
+            [0; 32],
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mounted.len(), expected.len());
+        assert_eq!(mounted, expected);
     }
 
     #[test]
