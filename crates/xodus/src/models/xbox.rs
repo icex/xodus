@@ -27,8 +27,8 @@ pub struct UserAuthProperties {
 pub struct XstsResponse {
     /// By the clock of the service, as `not_after` is.
     #[serde(default)]
-    pub issue_instant: Option<chrono::DateTime<chrono::Utc>>,
-    pub not_after: chrono::DateTime<chrono::Utc>,
+    pub issue_instant: Option<jiff::Timestamp>,
+    pub not_after: jiff::Timestamp,
     pub token: String,
     display_claims: DisplayClaims,
 }
@@ -131,6 +131,12 @@ mod title_claim_tests {
 }
 
 impl XstsResponse {
+    pub fn xuid(&self) -> Option<&str> {
+        self.display_claims
+            .xui
+            .first()
+            .and_then(|claim| claim.xid.as_deref())
+    }
     pub fn user_hash(&self) -> Option<&str> {
         self.display_claims
             .xui
@@ -141,13 +147,6 @@ impl XstsResponse {
     pub fn can_send_text(&self) -> bool {
         matches!(self.display_claims.xui.as_slice(), [user] if user.prv.as_deref()
             .is_some_and(|p| p.split_ascii_whitespace().any(|id| id == "252")))
-    }
-
-    pub fn xuid(&self) -> Option<&str> {
-        self.display_claims
-            .xui
-            .first()
-            .and_then(|claim| claim.xid.as_deref())
     }
 
     pub fn gamertag(&self) -> Option<&str> {

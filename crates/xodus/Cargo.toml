@@ -5,13 +5,14 @@ edition = "2024"
 rust-version = { workspace = true }
 
 [dependencies]
-xal = { git = "https://github.com/xodus-gaming/xal-rs", rev = "6aa2420f8f0d5e6f7460ff13f399037583a942f4", version = "0.1.3" }
+xal = { git = "https://github.com/xodus-gaming/xal-rs", rev = "79b9932e5266a1a087a81e7e015ae9460b72a173", version = "0.1.3" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 serde = { version = "1.0.229", features = ["derive"] }
 thiserror = { workspace = true }
 tracing = { workspace = true }
 chrono = { workspace = true }
+jiff = { workspace = true }
 base64 = { workspace = true }
 uuid = { workspace = true }
 serde_json = "1.0.154"
@@ -25,8 +26,7 @@ hmac = "0.13.0"
 bergshamra = "0.12.0"
 rsa = "0.10.0"
 sha2 = "0.11.1"
-p256 = { version = "0.13", features = ["ecdsa"] }
-rand_core06 = { package = "rand_core", version = "0.6" }
+p256 = { version = "0.14", features = ["ecdsa"] }
 cbc = "0.2.1"
 url = "2.5.9"
 aes-keywrap = "0.9.1"

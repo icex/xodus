@@ -317,9 +317,11 @@ impl Session {
 /// Until when to use a token: for as long as it was given, whatever the clock
 /// of this computer says about its end.
 fn usable_until(token: &XstsResponse) -> i64 {
-    let now = chrono::Utc::now();
-    let lasts = token.not_after - token.issue_instant.unwrap_or(now);
-    now.timestamp() + lasts.num_seconds() - RENEW_BEFORE
+    let now = jiff::Timestamp::now();
+    let lasts = token
+        .not_after
+        .duration_since(token.issue_instant.unwrap_or(now));
+    now.as_second() + lasts.as_secs() - RENEW_BEFORE
 }
 
 /// Where sessions come from. Tests hand out fixed ones.

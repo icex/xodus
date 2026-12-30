@@ -10,6 +10,7 @@ xodus = { path = "../xodus" }
 tokio = { workspace = true }
 reqwest = { workspace = true }
 chrono = { workspace = true }
+jiff = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 console-subscriber = { workspace = true, optional = true }

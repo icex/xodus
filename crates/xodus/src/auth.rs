@@ -302,9 +302,9 @@ pub async fn win32_identity_for(
         key_pkcs8,
         expires_at: user
             .not_after
-            .timestamp()
-            .min(device.not_after.timestamp())
-            .min(title.not_after.timestamp()),
+            .as_second()
+            .min(device.not_after.as_second())
+            .min(title.not_after.as_second()),
         device_token: device.token,
         title_token: title.token,
         user_token: user.token,

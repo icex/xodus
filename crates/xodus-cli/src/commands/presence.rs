@@ -267,7 +267,7 @@ impl TokenProvider for TitleMinter<'_> {
         if xsts.user_hash().is_none() {
             return Err(MintError::Failed("the token carries no user hash".into()));
         }
-        let expires_at = identity.expires_at.min(xsts.not_after.timestamp());
+        let expires_at = identity.expires_at.min(xsts.not_after.as_second());
         let policy = self.signature_policy().await;
         Ok(Credentials {
             authorization: xodus::api::xbox::get_xsts_auth_header(xsts),

@@ -315,12 +315,12 @@ fn verify_signature(seen: &Seen, signer: &RequestSigner) -> Result<(), String> {
     let proof = signer.proof_key();
     let coordinate = |text: &str| URL_SAFE_NO_PAD.decode(text).expect("proof key coordinate");
     let (x, y) = (coordinate(&proof.x), coordinate(&proof.y));
-    let point = p256::EncodedPoint::from_affine_coordinates(
-        p256::FieldBytes::from_slice(&x),
-        p256::FieldBytes::from_slice(&y),
+    let point = p256::Sec1Point::from_affine_coordinates(
+        &p256::FieldBytes::try_from(&x[..]).expect("a P-256 coordinate"),
+        &p256::FieldBytes::try_from(&y[..]).expect("a P-256 coordinate"),
         false,
     );
-    let key = p256::ecdsa::VerifyingKey::from_encoded_point(&point).expect("a P-256 key");
+    let key = p256::ecdsa::VerifyingKey::from_sec1_point(&point).expect("a P-256 key");
     let signature =
         p256::ecdsa::Signature::from_slice(&header[12..]).map_err(|e| format!("r||s: {e}"))?;
     key.verify(&message, &signature)
