@@ -15,6 +15,7 @@ use base64::Engine;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
+use p256::elliptic_curve::Generate;
 use serde::Serialize;
 
 /// The JWK the service expects as `ProofKey`.
@@ -38,7 +39,7 @@ pub struct RequestSigner {
 impl RequestSigner {
     pub fn generate() -> Self {
         Self {
-            key: SigningKey::random(&mut rand_core06::OsRng),
+            key: SigningKey::generate(),
         }
     }
 
@@ -50,15 +51,12 @@ impl RequestSigner {
 
     pub fn to_pkcs8(&self) -> Option<Vec<u8>> {
         use p256::pkcs8::EncodePrivateKey;
-        self.key
-            .to_pkcs8_der()
-            .ok()
-            .map(|d| d.as_bytes().to_vec())
+        self.key.to_pkcs8_der().ok().map(|d| d.as_bytes().to_vec())
     }
 
     /// The public half, in the shape the authenticate request wants.
     pub fn proof_key(&self) -> ProofKey {
-        let point = self.key.verifying_key().to_encoded_point(false);
+        let point = self.key.verifying_key().to_sec1_point(false);
         ProofKey {
             crv: "P-256".to_string(),
             alg: "ES256".to_string(),
@@ -88,7 +86,22 @@ impl RequestSigner {
         let d = h.finalize();
         format!(
             "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]
+            d[0],
+            d[1],
+            d[2],
+            d[3],
+            d[4],
+            d[5],
+            d[6],
+            d[7],
+            d[8],
+            d[9],
+            d[10],
+            d[11],
+            d[12],
+            d[13],
+            d[14],
+            d[15]
         )
     }
 

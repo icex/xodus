@@ -10,9 +10,12 @@ use super::{BinaryParse, BytesReader, EmptyReader};
 
 use std::cmp::{Ord, Ordering, PartialOrd};
 use std::fmt::{self, Debug, Display};
+use std::marker::PhantomData;
+use std::ops::Mul;
 
-use chrono::DateTime;
-use typenum::{U8, U16};
+use generic_array::ArrayLength;
+use jiff::{SignedDuration, Timestamp};
+use typenum::{Prod, U8, U16};
 use uuid::Uuid;
 
 /// A version number that consists of major, minor, patch, and build components.
@@ -91,32 +94,72 @@ impl BinaryParse for Uuid {
     }
 }
 
-/// Converts a Microsoft FILETIME (number of 100ns intervals since 1601-01-01 UTC)
-/// into a [`chrono::DateTime`]
+/// Converts a Microsoft FILETIME into a [`jiff::Timestamp`].
 #[inline]
-const fn microsoft_filetime(filetime: i64) -> DateTime<chrono::Utc> {
-    // FILETIME counts 100ns intervals since 1601-01-01 UTC.
-    // Unix time counts nanoseconds since 1970-01-01 UTC.
+fn microsoft_filetime(filetime: i64) -> Timestamp {
+    // FILETIME counts 100ns intervals since 1601-01-01T00:00:00Z.
+    const FILETIME_EPOCH: Timestamp = Timestamp::constant(-11_644_473_600, 0);
 
-    /// Number of 100 nanoseconds between FILETIME epoch and Unix time
-    const FILETIME_TO_UNIX: i64 = 116_444_736_000_000_000;
+    let duration = SignedDuration::try_from_nanos_i128(filetime as i128 * 100)
+        .expect("the i64 number of 100ns intervals always fits into a valid SignedDuration");
 
-    let unix_nanos = (filetime - FILETIME_TO_UNIX) * 100;
-    DateTime::from_timestamp_nanos(unix_nanos)
+    FILETIME_EPOCH.checked_add(duration).unwrap_or_else(|_| {
+        if duration.is_negative() {
+            Timestamp::MIN
+        } else {
+            Timestamp::MAX
+        }
+    })
 }
 
 /// A marker type that implements [`BinaryParse`] for parsing a Microsoft FILETIME
-/// into a [`chrono`]'s [`DateTime<Utc>`].
+/// into a [`jiff`]'s [`Timestamp`].
 pub struct Filetime;
 
 impl BinaryParse for Filetime {
-    type Output = DateTime<chrono::Utc>;
+    type Output = Timestamp;
     type Size = U8;
 
     #[inline]
     fn parse<'a>(r: BytesReader<'a, Self::Size>) -> (Self::Output, EmptyReader<'a>) {
         let (filetime, r) = r.read::<LeI64>();
         (microsoft_filetime(filetime), r)
+    }
+}
+
+fn parse_utf16le_lossy(data: &[u8]) -> String {
+    // Find the first null character
+    let end = data
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .position(|c| *c == [0, 0])
+        .map_or(data.len(), |i| i * 2);
+
+    String::from_utf16le_lossy(&data[..end])
+}
+
+/// A marker type that implements [`BinaryParse`] for parsing a little-endian
+/// UTF-16 string from an array of `Units` code units (2 bytes each).
+///
+/// Invalid data will be replaced with the replacement character, and the
+/// string will get truncated at the first null character.
+pub struct Utf16LeLossy<Units: ArrayLength> {
+    _phantom: PhantomData<Units>,
+}
+
+impl<Units> BinaryParse for Utf16LeLossy<Units>
+where
+    Units: ArrayLength,
+    Units: Mul<typenum::U2, Output: ArrayLength>,
+{
+    type Output = String;
+    type Size = Prod<Units, typenum::U2>;
+
+    #[inline]
+    fn parse<'a>(r: BytesReader<'a, Self::Size>) -> (Self::Output, EmptyReader<'a>) {
+        let (bytes, r) = r.remaining();
+        (parse_utf16le_lossy(bytes), r)
     }
 }
 

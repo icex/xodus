@@ -8,6 +8,7 @@ use crate::models::secrets::{LegacyToken, Token};
 use crate::models::soap;
 
 mod rst;
+pub use rst::RSTError;
 mod utils;
 
 pub const XML_HEADER: &str = r#"<?xml version="1.0" encoding="UTF-8"?>"#;
@@ -34,7 +35,7 @@ pub async fn login_device_credential(
 pub async fn authenticate_device(
     client: &reqwest::Client,
     username: String,
-    private_key: rsa::RsaPrivateKey,
+    private_key: rsa::PrivateKey,
 ) -> Result<soap::Envelope, rst::RSTError> {
     let request = rst::RSTRequestBuilder::new()
         .username(soap::UsernameToken::devicetoken(username))
@@ -48,8 +49,8 @@ pub async fn authenticate_device(
 pub async fn exchange_device_token(
     client: &reqwest::Client,
     token: LegacyToken,
-    hosting_app: String,
-    scope: String,
+    hosting_app: &str,
+    scope: &str,
     policy: Option<soap::PolicyReference>,
 ) -> Result<soap::RequestSecurityTokenResponse, rst::RSTError> {
     let secret = BASE64_STANDARD.decode(
@@ -66,18 +67,28 @@ pub async fn exchange_device_token(
 
     let request = rst::RSTRequestBuilder::new()
         .sso_flags("SsoRestr")
-        .hosting_app(&hosting_app)
+        .hosting_app(hosting_app)
         .device_token(token)
         .signature(rst::RSTSignature::Hmac {
             clep_secret: &*hmac_secret,
             tpm_secret: &[],
         })
-        .scope_policy(&scope, policy)
+        .scope_policy(scope, policy)
         .build()?;
 
     let envelope = request.request(client).await?;
 
     device_response(envelope)
+}
+
+/// The `reqstatus` of a fault. A number, never a response body, credential or
+/// inline URL.
+pub(crate) fn fault_status(pp: Option<soap::PP>) -> Option<u32> {
+    let code = pp?.req_status?;
+    match code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
+        Some(hex) => u32::from_str_radix(hex, 16).ok(),
+        None => code.parse().ok(),
+    }
 }
 
 fn device_response(
@@ -91,18 +102,7 @@ fn device_response(
             .next()
             .ok_or(rst::RSTError::EmptyDeviceTokenResponse),
         soap::BodyContent::Fault(_) => {
-            // Status is a number, never a response body, credential or inline URL.
-            let status = envelope
-                .header
-                .pp
-                .and_then(|pp| pp.req_status)
-                .and_then(|code| {
-                    if let Some(hex) = code.strip_prefix("0x").or_else(|| code.strip_prefix("0X")) {
-                        u32::from_str_radix(hex, 16).ok()
-                    } else {
-                        code.parse::<u32>().ok()
-                    }
-                });
+            let status = fault_status(envelope.header.pp);
             Err(rst::RSTError::DeviceCredentialRejected { status })
         }
         _ => Err(rst::RSTError::UnexpectedDeviceTokenResponse),
@@ -126,14 +126,9 @@ pub async fn exchange_device_token_managed(
             else {
                 return Err(rst::RSTError::InvalidDeviceCredential);
             };
-            let issued = exchange_device_token(
-                client,
-                device.clone(),
-                hosting_app.clone(),
-                scope.clone(),
-                policy.clone(),
-            )
-            .await?;
+            let issued =
+                exchange_device_token(client, device.clone(), &hosting_app, &scope, policy.clone())
+                    .await?;
             Ok((issued, device))
         },
         || async {
@@ -171,7 +166,7 @@ pub async fn exchange_user_token(
     device_token: LegacyToken,
     inline_token: Option<String>,
     inline_ux: Option<String>,
-    hosting_app: String,
+    hosting_app: &str,
     scope_policies: &[(String, Option<soap::PolicyReference>)],
 ) -> Result<ExchangeUserTokenOutcome, rst::RSTError> {
     let secret = BASE64_STANDARD.decode(device_token.binary_secret.as_ref().unwrap())?;
@@ -183,7 +178,7 @@ pub async fn exchange_user_token(
         .username(soap::UsernameToken::user_hint(username))
         .device_token(device_token)
         .user_token(Token::Legacy(user_token))
-        .hosting_app(&hosting_app)
+        .hosting_app(hosting_app)
         .sso_flags("SsoRestr")
         .license_signature_key_version(None)
         .signature(rst::RSTSignature::Hmac {
@@ -338,6 +333,7 @@ mod test {
     }
 
     #[tokio::test]
+    #[ignore = "uses this computer's keyring and signs in"]
     async fn test_get_xbox_live_dev_token() {
         let client = reqwest::Client::new();
 
@@ -351,16 +347,17 @@ mod test {
         let resp = exchange_device_token(
             &client,
             token,
-            "{28C08266-F973-4AE6-FFE4-409B249F138F}".to_string(),
-            "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0".to_owned(),
+            "{28C08266-F973-4AE6-FFE4-409B249F138F}",
+            "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0",
             Some(soap::PolicyReference::token_broker()),
         )
         .await
         .unwrap();
 
         let ms_device_token: Token = resp.into();
-        let Token::Compact(ms_device_token) = ms_device_token else {
-            todo!("Unsupported token");
+        let ms_device_token = match ms_device_token {
+            Token::Compact(t) => t,
+            Token::Legacy(_) => todo!("Unsupported token"),
         };
 
         println!("{}", ms_device_token);

@@ -1,11 +1,23 @@
-//! Normalize MSA beneficiary tickets only at Microsoft Store request boundaries.
+//! Normalize MSA tickets only at Microsoft Store request boundaries.
 //!
 //! STS delegationcompact tickets are stored as `d=` for Xbox authentication.
-//! Store Collections rejects that beneficiary form with InvalidMsaTicketFormat;
-//! its compact form is `t=<opaque payload>&p=`. Preserve encoding and padding,
-//! and keep stored credentials and device-ticket headers unchanged.
+//! Store services reject that form. As a beneficiary, Collections answers
+//! InvalidMsaTicketFormat. As the device ticket in `Authorization`,
+//! Collections answers 401 InvalidDeviceToken and licensing answers 401. The
+//! Store's compact form is `t=<opaque payload>&p=`. Preserve encoding and
+//! padding, and keep stored credentials unchanged.
 
+/// A user ticket for a Store beneficiary (`identityValue`).
 pub fn user_ticket(ticket: String) -> String {
+    compact(ticket)
+}
+
+/// A device ticket for a Store `Authorization` header.
+pub fn device_ticket(ticket: String) -> String {
+    compact(ticket)
+}
+
+fn compact(ticket: String) -> String {
     match ticket.strip_prefix("d=") {
         Some(value) if !value.is_empty() => {
             if value.contains("&p=") {
@@ -49,6 +61,16 @@ mod tests {
         for ticket in ["", "d=", "synthetic", "t=synthetic", "D=synthetic"] {
             assert_eq!(user_ticket(ticket.into()), ticket);
         }
+    }
+
+    #[test]
+    fn a_delegation_device_ticket_becomes_a_store_compact_ticket() {
+        assert_eq!(
+            device_ticket("d=synthetic+/payload==".into()),
+            "t=synthetic+/payload==&p="
+        );
+        let compact = "t=synthetic&p=";
+        assert_eq!(device_ticket(compact.into()), compact);
     }
 
     #[test]

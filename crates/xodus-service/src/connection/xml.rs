@@ -2,6 +2,7 @@ use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::future::Future;
 use std::hash::Hash;
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -749,7 +750,7 @@ async fn xsts_token_with(
     let payload = XSTSTokenResponse {
         xuid: xsts.xuid().unwrap_or_default().to_string(),
         gamertag: xsts.gamertag().unwrap_or_default().to_string(),
-        expiry: xsts.not_after.timestamp(),
+        expiry: xsts.not_after.as_second(),
         token,
         signature,
     };
@@ -812,10 +813,10 @@ pub async fn parse_message(
 
             let ms_device_rps_token = if let Some((Token::Compact(ms_device_token), Ok(lifetime))) =
                 Some(device_token_resp).map(|t| {
-                    let expiry = chrono::DateTime::parse_from_rfc3339(&t.lifetime.expires);
+                    let expiry = jiff::Timestamp::from_str(&t.lifetime.expires);
                     (t.into(), expiry)
                 }) {
-                Some((ms_device_token, lifetime.timestamp()))
+                Some((ms_device_token, lifetime.as_second()))
             } else {
                 None
             };
@@ -827,7 +828,7 @@ pub async fn parse_message(
                 device_token.clone(),
                 None,
                 Some("Silent".to_string()),
-                req.client_id.clone(),
+                &req.client_id,
                 &[
                     (
                         format!("scope={scope}&api-version=2.0&clientid={}", req.client_id),
@@ -855,14 +856,14 @@ pub async fn parse_message(
                         }
                     }
                     let token = collection.security_tokens.remove(0);
-                    let expiry = chrono::DateTime::parse_from_rfc3339(&token.lifetime.expires)?;
+                    let expiry = jiff::Timestamp::from_str(&token.lifetime.expires)?;
                     let token: Token = token.into();
                     let Token::Compact(user_token) = token else {
                         return Ok(vec![]);
                     };
                     let payload = MSATokenResponse {
                         token: user_token,
-                        expiry: expiry.timestamp(),
+                        expiry: expiry.as_second(),
                         device_expiry: ms_device_rps_token.as_ref().map(|(_, r)| *r).unwrap_or(0),
                         device_rps: ms_device_rps_token
                             .map(|(t, _)| t)

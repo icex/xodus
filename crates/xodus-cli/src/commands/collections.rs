@@ -215,7 +215,9 @@ async fn msa_device_ticket(
     .map_err(|e| format!("MSA device exchange failed: {e:?}"))?;
 
     match Token::from(issued) {
-        Token::Compact(ticket) => Ok(ticket),
+        // A `d=` delegation ticket gets 401 InvalidDeviceToken here; the
+        // Store wants its compact form.
+        Token::Compact(ticket) => Ok(xodus::licensing::store_ticket::device_ticket(ticket)),
         Token::Legacy(_) => Err("device exchange returned a legacy token".into()),
     }
 }
@@ -249,7 +251,7 @@ async fn msa_user_ticket(
         dev_token,
         None,
         Some("Silent".to_string()),
-        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string(),
+        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}",
         &[(target.to_owned(), Some(soap::PolicyReference::mbi_ssl()))],
     )
     .await

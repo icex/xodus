@@ -15,21 +15,23 @@ const SECRET: &str = "eyJTESTSECRETTOKENaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 const XUID: &str = "2535400000000001";
 
 #[derive(Clone, Debug)]
-struct Seen {
-    method: String,
-    path: String,
-    headers: HashMap<String, String>,
-    body: String,
-    at: Instant,
+pub(crate) struct Seen {
+    pub(crate) method: String,
+    pub(crate) path: String,
+    pub(crate) headers: HashMap<String, String>,
+    pub(crate) body: String,
+    pub(crate) at: Instant,
 }
 
 #[derive(Clone)]
-enum Reply {
+pub(crate) enum Reply {
     Status(u16, Vec<(&'static str, String)>, String),
     /// Read the request, then hang up without answering.
     HangUp,
     /// Read the request and never answer it.
     Stall,
+    /// Answer it with 200 and this after a while.
+    Late(Duration, String),
 }
 
 fn ok(heartbeat: Option<&str>) -> Reply {
@@ -43,10 +45,11 @@ fn status(code: u16) -> Reply {
     Reply::Status(code, Vec::new(), String::new())
 }
 
-type Script = Arc<dyn Fn(&Seen, usize) -> Reply + Send + Sync>;
+pub(crate) type Script = Arc<dyn Fn(&Seen, usize) -> Reply + Send + Sync>;
 
-struct Server {
-    base: String,
+pub(crate) struct Server {
+    pub(crate) base: String,
+    pub(crate) connections: Arc<AtomicUsize>,
     seen: Arc<Mutex<Vec<Seen>>>,
 }
 
@@ -65,7 +68,7 @@ impl Server {
         .await
     }
 
-    async fn with_script(script: Script) -> Server {
+    pub(crate) async fn with_script(script: Script) -> Server {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -73,21 +76,28 @@ impl Server {
         let seen: Arc<Mutex<Vec<Seen>>> = Arc::default();
         let posts = Arc::new(AtomicUsize::new(0));
         let recorded = seen.clone();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let accepted = connections.clone();
         tokio::spawn(async move {
             loop {
                 let Ok((socket, _)) = listener.accept().await else {
                     return;
                 };
+                accepted.fetch_add(1, Ordering::SeqCst);
                 let (script, recorded, posts) = (script.clone(), recorded.clone(), posts.clone());
                 tokio::spawn(async move {
                     let _ = serve(socket, script, recorded, posts).await;
                 });
             }
         });
-        Server { base, seen }
+        Server {
+            base,
+            connections,
+            seen,
+        }
     }
 
-    fn seen(&self) -> Vec<Seen> {
+    pub(crate) fn seen(&self) -> Vec<Seen> {
         self.seen.lock().unwrap().clone()
     }
 
@@ -183,6 +193,13 @@ async fn serve(
         match reply {
             Reply::HangUp => return Ok(()),
             Reply::Stall => std::future::pending::<()>().await,
+            Reply::Late(wait, body) => {
+                tokio::time::sleep(wait).await;
+                let length = body.len();
+                let response =
+                    format!("HTTP/1.1 200 Scripted\r\nContent-Length: {length}\r\n\r\n{body}");
+                socket.write_all(response.as_bytes()).await?;
+            }
             Reply::Status(code, headers, body) => {
                 let mut response = format!("HTTP/1.1 {code} Scripted\r\n");
                 for (name, value) in headers {
@@ -298,12 +315,12 @@ fn verify_signature(seen: &Seen, signer: &RequestSigner) -> Result<(), String> {
     let proof = signer.proof_key();
     let coordinate = |text: &str| URL_SAFE_NO_PAD.decode(text).expect("proof key coordinate");
     let (x, y) = (coordinate(&proof.x), coordinate(&proof.y));
-    let point = p256::EncodedPoint::from_affine_coordinates(
-        p256::FieldBytes::from_slice(&x),
-        p256::FieldBytes::from_slice(&y),
+    let point = p256::Sec1Point::from_affine_coordinates(
+        &p256::FieldBytes::try_from(&x[..]).expect("a P-256 coordinate"),
+        &p256::FieldBytes::try_from(&y[..]).expect("a P-256 coordinate"),
         false,
     );
-    let key = p256::ecdsa::VerifyingKey::from_encoded_point(&point).expect("a P-256 key");
+    let key = p256::ecdsa::VerifyingKey::from_sec1_point(&point).expect("a P-256 key");
     let signature =
         p256::ecdsa::Signature::from_slice(&header[12..]).map_err(|e| format!("r||s: {e}"))?;
     key.verify(&message, &signature)
@@ -671,6 +688,7 @@ async fn network_failures_back_off_and_recover() {
     let base = format!("http://{}", closed.local_addr().unwrap());
     drop(closed);
     let gone = Server {
+        connections: Arc::default(),
         base,
         seen: Arc::default(),
     };

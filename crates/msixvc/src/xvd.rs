@@ -439,11 +439,11 @@ pub fn check_identity(header: &XvdHeader, identity: &PackageIdentity) -> Result<
         .filter(|c| !matches!(c, '-' | '{' | '}'))
         .flat_map(char::to_lowercase)
         .collect();
-    let pduid = header.pduid.simple().to_string();
-    if header.pduid.is_nil() || !version_id.trim_end().ends_with(&pduid) {
+    let pduid = header.package_version_id.simple().to_string();
+    if header.package_version_id.is_nil() || !version_id.trim_end().ends_with(&pduid) {
         return Err(mismatch(
             "pduid",
-            header.pduid.to_string(),
+            header.package_version_id.to_string(),
             &identity.version_id,
         ));
     }
@@ -1012,7 +1012,7 @@ impl XvdFile {
     {
         let mut files = HashMap::new();
 
-        let user_data_offset = self.layout.user_data.start.0 as u64;
+        let user_data_offset = self.layout.user_data.start.to_bytes().0;
         file.seek(SeekFrom::Start(user_data_offset)).await?;
         let user_data_header = {
             let mut buf = XvdUserDataHeader::buffer();
@@ -1020,31 +1020,24 @@ impl XvdFile {
             XvdUserDataHeader::from_array(&buf)
         };
         if user_data_header.t == 0 {
-            let mut off = user_data_offset + user_data_header.length as u64;
+            let off = user_data_offset + user_data_header.length as u64;
             file.seek(SeekFrom::Start(off)).await?;
             let user_data_package_files_header = {
                 let mut buf = XvdUserDataPackageFilesHeader::buffer();
                 file.read_exact(&mut buf).await?;
                 XvdUserDataPackageFilesHeader::from_array(&buf)
             };
-            off += XvdUserDataPackageFilesHeader::SIZE as u64;
+
             let mut buf = XvdUserDataPackageFileEntry::buffer();
             for _ in 0..user_data_package_files_header.file_count {
-                file.seek(SeekFrom::Start(off)).await?;
                 file.read_exact(&mut buf).await?;
                 let user_data_package_file_entry = XvdUserDataPackageFileEntry::from_array(&buf);
-                off += XvdUserDataPackageFileEntry::SIZE as u64;
                 let o = user_data_package_file_entry.offset;
                 let s: u32 = user_data_package_file_entry.size;
                 let fullname = user_data_package_file_entry.file_path;
-                let end = fullname
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(fullname.len());
-                let pfull_name: String = String::from_utf16(&fullname[..end])?;
 
                 files.insert(
-                    pfull_name,
+                    fullname,
                     UserPackageFile {
                         offset: user_data_offset + XvdUserDataHeader::SIZE as u64 + o as u64,
                         length: s as u64,
@@ -1616,8 +1609,11 @@ impl XvdFile {
             let to_write = if let Some(crypto) = &crypto {
                 self.decrypt_page(&mut page, absolute_page, crypto)?;
                 to_write
-            } else if sfile.keep_encrypted {
-                // Decryption needs full 4k blocks
+            } else if sfile.keep_encrypted && !decrypt_all {
+                // Kept for a later mount, and decryption needs full 4k blocks.
+                // A mounted image ends where the file does: also one from a
+                // section that was never encrypted, whose signature a tail of
+                // zeros would break.
                 PAGE_SIZE
             } else {
                 to_write
@@ -1884,6 +1880,42 @@ mod tests {
         xvd.hashes.units[index] = 400;
         xvd.encrypted_section_infos[0].header_id = XvcRegionId::Other(18);
         assert!(!xvd.accepts_installed_page(&file, 0, key, clear));
+    }
+
+    /// A program is installed in whole pages. What the game is given of it has
+    /// to end where the file ends: the signature of a program covers all bytes
+    /// behind its certificates, so zeros there make it a changed file.
+    #[tokio::test]
+    async fn a_mounted_image_from_a_plain_section_has_no_padding() {
+        let package = package();
+        let xvd = parse_verified(&package.bytes).await.unwrap();
+        let (mut file, expected) = sample_file(&package);
+        file.keep_encrypted = true;
+
+        let mut installed = Vec::new();
+        xvd.extract_file(
+            &mut Cursor::new(&package.bytes),
+            &mut installed,
+            &file,
+            [0; 32],
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(installed.len(), 4 * PAGE_SIZE);
+
+        let mut mounted = Vec::new();
+        xvd.mount_mem_fd(
+            &mut installed.as_slice(),
+            &mut mounted,
+            &file,
+            [0; 32],
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mounted.len(), expected.len());
+        assert_eq!(mounted, expected);
     }
 
     #[test]

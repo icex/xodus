@@ -1,15 +1,49 @@
+use crate::licensing::content::LicenseContentError;
 use crate::licensing::splicense::{DeviceKey, SPLicense};
 use crate::models::live::ExchangeUserTokenOutcome;
 use crate::models::secrets::Token;
 use crate::models::soap;
 use crate::tokens::TokenManager;
 
+/// Why there is no licence.
+#[derive(Debug, thiserror::Error)]
+pub enum AcquireError {
+    /// Licensing has answered that the account is not entitled to the content.
+    #[error("{0}")]
+    NotEntitled(String),
+    /// It could not be asked, or its answer says nothing about ownership.
+    #[error("{0}")]
+    Failed(String),
+}
+
+impl From<&str> for AcquireError {
+    fn from(cause: &str) -> Self {
+        Self::Failed(cause.into())
+    }
+}
+
+impl From<String> for AcquireError {
+    fn from(cause: String) -> Self {
+        Self::Failed(cause)
+    }
+}
+
+impl From<LicenseContentError> for AcquireError {
+    fn from(error: LicenseContentError) -> Self {
+        let cause = error.to_string();
+        match error {
+            LicenseContentError::NotEntitled { .. } => Self::NotEntitled(cause),
+            _ => Self::Failed(cause),
+        }
+    }
+}
+
 pub async fn get_license(
     client: &reqwest::Client,
     tokens: &TokenManager,
     content_id: String,
     market: String,
-) -> std::result::Result<(DeviceKey, SPLicense), String> {
+) -> std::result::Result<(DeviceKey, SPLicense), AcquireError> {
     let user = tokens
         .get_user()
         .map_err(|_| "Store account is signed out or changed")?;
@@ -17,7 +51,7 @@ pub async fn get_license(
         .get_user_sts_token()
         .map_err(|_| "Store account credentials are unavailable")?;
     let Token::Legacy(legacy) = user_token else {
-        return Err("Unspported user token".to_string());
+        return Err("Unspported user token".into());
     };
 
     let (ms_device_token, dev_token) = crate::api::live::exchange_device_token_managed(
@@ -37,7 +71,7 @@ pub async fn get_license(
         dev_token,
         None,
         Some("Silent".to_string()),
-        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}".to_string(),
+        "{d6d5a677-0872-4ab0-9442-bb792fce85c5}",
         &[(
             "www.microsoft.com".to_owned(),
             Some(soap::PolicyReference::mbi_ssl()),
@@ -48,12 +82,12 @@ pub async fn get_license(
 
     let ms_device_token: Token = ms_device_token.into();
     let Token::Compact(ms_device_token) = ms_device_token else {
-        return Err("Unsupported token".to_string());
+        return Err("Unsupported token".into());
     };
 
     let user_token: Token = match user_token {
         ExchangeUserTokenOutcome::Fault(_) => {
-            return Err("Failed to get exchange MS token".to_string());
+            return Err("Failed to get exchange MS token".into());
         }
         ExchangeUserTokenOutcome::Issued(
             soap::BodyContent::RequestSecurityTokenResponseCollection(collection),
@@ -71,7 +105,7 @@ pub async fn get_license(
         _ => return Err("Store account supplied an unsupported response".into()),
     };
     let Token::Compact(user_token) = user_token else {
-        return Err("Unsupported token".to_string());
+        return Err("Unsupported token".into());
     };
 
     let (_content, game_license) = crate::licensing::content::get_license_content(
@@ -82,8 +116,7 @@ pub async fn get_license(
         content_id,
         market,
     )
-    .await
-    .map_err(|err| err.to_string())?;
+    .await?;
 
     let game_splicense = SPLicense::parse_base64(&game_license.splicense_block)
         .map_err(|_| "Invalid content licence")?;
@@ -98,4 +131,29 @@ pub async fn get_license(
         .ok_or("Device licence has no key")?
         .derive_device_key();
     Ok((key, game_splicense))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_answer_that_says_so_means_not_entitled() {
+        let refused = LicenseContentError::NotEntitled {
+            description: "no".into(),
+        };
+        assert!(matches!(
+            AcquireError::from(refused),
+            AcquireError::NotEntitled(_)
+        ));
+        for other in [
+            LicenseContentError::InvalidResponse,
+            LicenseContentError::Refused {
+                status: reqwest::StatusCode::UNAUTHORIZED,
+                reason: None,
+            },
+        ] {
+            assert!(matches!(AcquireError::from(other), AcquireError::Failed(_)));
+        }
+    }
 }

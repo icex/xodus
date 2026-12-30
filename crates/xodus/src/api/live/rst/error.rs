@@ -2,6 +2,13 @@
 pub enum RSTError {
     #[error("Error making a request {0:?}")]
     Request(#[from] reqwest::Error),
+    /// An error status without a SOAP answer, such as an outage or a throttle.
+    /// `retry_after` is the header as it was sent.
+    #[error("The Microsoft account service answered HTTP {status}")]
+    Status {
+        status: u16,
+        retry_after: Option<String>,
+    },
     #[error("Error serializing request {0:?}")]
     Serialization(#[from] quick_xml::SeError),
     #[error("Error deserializing response {0:?}")]
@@ -30,6 +37,12 @@ pub enum RSTError {
     MissingNonce,
     #[error("Unexpected error deriving hmac key")]
     HmacKey,
+    #[error("Response contains an invalid encrypted payload")]
+    InvalidEncryptedPayload,
+    #[error("Unable to decrypt response")]
+    Decryption,
+    #[error("Decrypted response is not valid UTF-8")]
+    Utf8(#[from] std::str::Utf8Error),
     #[error("The signature verification failed - {0}")]
     InvalidResponseSignature(String),
 }

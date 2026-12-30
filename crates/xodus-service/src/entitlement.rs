@@ -1,8 +1,9 @@
 //! A title-bound Store licence. No running-title or player ownership inference.
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use xodus::licensing::acquire::AcquireError;
 use xodus::tokens::TokenManager;
 
 pub struct Entitlement {
@@ -13,6 +14,9 @@ pub struct Entitlement {
     /// Products the Store catalog was asked about, and whether it ties each
     /// one to the bound product. Only answers the catalog gave are kept.
     family: tokio::sync::Mutex<HashMap<String, bool>>,
+    /// The Store account's active durables and when they were fetched, for
+    /// licence-only add-ons that have no package to license.
+    owned: tokio::sync::Mutex<Option<(Instant, HashSet<String>)>>,
 }
 
 /// The relationships under which a product's own catalog entry names the game
@@ -57,12 +61,24 @@ struct Check {
     granted: Option<Instant>,
 }
 
-/// How long a verified grant outlives failed checks. The licensing endpoint
-/// cannot tell this service "denied" from "unreachable", and the runtime
-/// treats a false answer as a lost licence -- so without this, a network blip
-/// or going offline ends a game that was licensed a minute earlier. A real
-/// revocation is honoured once the grace has run out.
+/// How long a verified grant outlives checks that failed. The runtime treats
+/// a false answer as a lost licence -- so without this, a network blip or
+/// going offline ends a game that was licensed a minute earlier. An answer
+/// that the account is not entitled ends the grant at once.
 const GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// When the licence was last granted, after another check of it.
+fn last_grant<T>(
+    checked: &Result<Result<T, AcquireError>, tokio::time::error::Elapsed>,
+    before: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    match checked {
+        Ok(Ok(_)) => Some(now),
+        Ok(Err(AcquireError::NotEntitled(_))) => None,
+        Ok(Err(AcquireError::Failed(_))) | Err(_) => before,
+    }
+}
 
 impl Entitlement {
     pub fn from_env() -> Result<Option<Arc<Self>>, String> {
@@ -84,6 +100,7 @@ impl Entitlement {
                     )?,
                     cached: Default::default(),
                     family: Default::default(),
+                    owned: Default::default(),
                 })))
             }
             _ => Err("invalid Store title binding".into()),
@@ -115,6 +132,7 @@ impl Entitlement {
                     content,
                     cached: Default::default(),
                     family: Default::default(),
+                    owned: Default::default(),
                     related: Default::default(),
                 }),
             );
@@ -129,6 +147,7 @@ impl Entitlement {
             content: "00000000-0000-0000-0000-000000000001".into(),
             cached: Default::default(),
             family: Default::default(),
+            owned: Default::default(),
             related: Default::default(),
         })
     }
@@ -138,19 +157,28 @@ impl Entitlement {
         &self.product
     }
 
-    /// Refuse licence tokens for products that are not this title's own.
+    /// The products of a licence request this title may be signed for.
     ///
     /// The bound product always passes. Any other ID must be a Store product
     /// ID (twelve characters, or sixteen with a SKU) whose own catalog entry
     /// names the bound product under one of the family relationships. That
     /// covers a game's add-ons, consumables, DLC and editions, and nothing the
-    /// game merely lists, such as bundles. The
-    /// catalog is the only source for those relationships; when it cannot be
-    /// reached, or does not list a product, the request is refused rather
-    /// than signed on the title's word. The licensing request needs the
-    /// network as well, so an unreachable catalog costs nothing that would
-    /// have worked.
-    pub async fn admit_products<L, Fut>(&self, wanted: &[String], lookup: L) -> Result<(), String>
+    /// game merely lists, such as bundles. One product that belongs elsewhere
+    /// refuses the whole request.
+    ///
+    /// The catalog is the only source for those relationships, and nothing is
+    /// signed on the title's word. A product it does not list at all is left
+    /// out of the request, not a reason to refuse the rest: games ask for
+    /// products the Store has not published (Dungeons II does), and refusing
+    /// those kept the owner of the game itself from playing. If nothing else
+    /// is left, the request is refused. So is one made while the catalog
+    /// cannot be reached; the licensing request needs the network as well, so
+    /// that costs nothing that would have worked.
+    pub async fn admit_products<L, Fut>(
+        &self,
+        wanted: &[String],
+        lookup: L,
+    ) -> Result<Vec<String>, String>
     where
         L: FnOnce(Vec<String>) -> Fut,
         Fut: std::future::Future<Output = Result<Vec<Value>, &'static str>>,
@@ -168,7 +196,7 @@ impl Entitlement {
             }
         }
         if products.is_empty() {
-            return Ok(());
+            return Ok(wanted.to_vec());
         }
         let mut family = self.family.lock().await;
         let unknown: Vec<_> = products
@@ -196,16 +224,87 @@ impl Entitlement {
         }
         let refused: Vec<_> = products
             .iter()
-            .filter(|id| family.get(*id) != Some(&true))
+            .filter(|id| family.get(*id) == Some(&false))
             .collect();
-        if refused.is_empty() {
-            Ok(())
-        } else {
-            Err(format!(
+        if !refused.is_empty() {
+            return Err(format!(
                 "refused a licence token for {refused:?}: the Store catalog does not list them as add-ons or editions of {}",
                 self.product
-            ))
+            ));
         }
+        let (admitted, unlisted): (Vec<_>, Vec<_>) = wanted.iter().cloned().partition(|id| {
+            let product = id[..12].to_ascii_uppercase();
+            product.eq_ignore_ascii_case(&self.product) || family.contains_key(&product)
+        });
+        if admitted.is_empty() {
+            return Err(format!(
+                "refused a licence token for {unlisted:?}: the Store catalog does not list them"
+            ));
+        }
+        if !unlisted.is_empty() {
+            tracing::warn!(
+                "left {unlisted:?} out of a licence token request for {}: the Store catalog does not list them",
+                self.product
+            );
+        }
+        Ok(admitted)
+    }
+
+    /// Whether the Store account owns `product`, a licence-only add-on of the
+    /// bound title: an add-on with no package, so no content ID to license
+    /// and nothing [`Self::valid`] can check.
+    ///
+    /// Both conditions come from Microsoft, never from the title: the
+    /// product's own catalog entry must name the bound product as its parent
+    /// (the same rule as [`Self::admit_products`]), and the account's
+    /// collection must list it as an active durable. The title itself and
+    /// packaged add-ons are left to [`Self::valid`]. Any failure answers
+    /// "not owned". The collection is fetched at most once a minute, since a
+    /// title asks about each of its add-ons in turn.
+    pub async fn owned_addon<L, LookupFut, O, OwnedFut>(
+        &self,
+        product: &str,
+        lookup: L,
+        owned: O,
+    ) -> bool
+    where
+        L: FnOnce(Vec<String>) -> LookupFut,
+        LookupFut: std::future::Future<Output = Result<Vec<Value>, &'static str>>,
+        O: FnOnce() -> OwnedFut,
+        OwnedFut: std::future::Future<Output = Result<HashSet<String>, &'static str>>,
+    {
+        let product = product.to_ascii_uppercase();
+        if product.len() != 12
+            || !product.bytes().all(|b| b.is_ascii_alphanumeric())
+            || product.eq_ignore_ascii_case(&self.product)
+            || self.related.contains_key(&product)
+        {
+            return false;
+        }
+        if let Err(refusal) = self
+            .admit_products(std::slice::from_ref(&product), lookup)
+            .await
+        {
+            tracing::debug!("{refusal}");
+            return false;
+        }
+        let mut cache = self.owned.lock().await;
+        if !cache
+            .as_ref()
+            .is_some_and(|(at, _)| at.elapsed() < Duration::from_secs(60))
+        {
+            match owned().await {
+                Ok(set) => *cache = Some((Instant::now(), set)),
+                Err(cause) => {
+                    tracing::warn!(product = %product, "Store collection check failed: {cause}");
+                    *cache = None;
+                    return false;
+                }
+            }
+        }
+        cache
+            .as_ref()
+            .is_some_and(|(_, set)| set.contains(&product))
     }
 
     pub async fn valid(
@@ -243,14 +342,11 @@ impl Entitlement {
         .await;
         let signed_in = tokens.get_user().is_ok() && tokens.get_user_sts_token().is_ok();
         let now = Instant::now();
-        let granted = match &checked {
-            Ok(Ok(_)) => Some(now),
-            _ => previous.and_then(|check| check.granted),
-        };
+        let granted = last_grant(&checked, previous.and_then(|check| check.granted), now);
         let valid = signed_in && granted.is_some_and(|at| now.duration_since(at) < GRACE);
         if !matches!(checked, Ok(Ok(_))) {
             let cause = match &checked {
-                Ok(Err(e)) => e.clone(),
+                Ok(Err(e)) => e.to_string(),
                 _ => "timed out".to_string(),
             };
             tracing::warn!(
@@ -282,6 +378,118 @@ fn uuid_valid(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed check keeps a grant for a while, a denial does not.
+    #[tokio::test]
+    async fn a_denial_ends_the_grant_and_a_failure_does_not() {
+        let now = Instant::now();
+        let before = Some(now);
+        let timeout = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let failed = Ok(Err::<(), _>(AcquireError::Failed("offline".into())));
+        let denied = Ok(Err::<(), _>(AcquireError::NotEntitled("no".into())));
+        assert_eq!(last_grant(&failed, before, now), before);
+        assert_eq!(last_grant::<()>(&Err(timeout), before, now), before);
+        assert_eq!(last_grant(&denied, before, now), None);
+        assert_eq!(last_grant(&failed, None, now), None);
+        assert_eq!(last_grant(&Ok(Ok(())), None, now), Some(now));
+    }
+
+    fn addon_entry(id: &str, parent: &str) -> Value {
+        serde_json::json!({
+            "ProductId": id,
+            "MarketProperties": [{"RelatedProducts": [
+                {"RelatedProductId": parent, "RelationshipType": "addOnParent"}
+            ]}]
+        })
+    }
+
+    /// Licence-only add-ons are owned exactly when Microsoft says both that
+    /// the add-on belongs to the bound title and that the account owns it.
+    #[tokio::test]
+    async fn licence_only_addons_need_catalog_family_and_an_active_collection_entry() {
+        let binding = Entitlement::fixture("9TESTPARENT0");
+        let catalog = |ids: Vec<String>| async move {
+            Ok::<_, &'static str>(
+                ids.iter()
+                    .map(|id| match id.as_str() {
+                        "9TESTADDON01" | "9TESTADDON02" => addon_entry(id, "9TESTPARENT0"),
+                        "9OTHERGAME01" => addon_entry(id, "9OTHERPARENT"),
+                        _ => serde_json::json!({"ProductId": id}),
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let collection = || async {
+            Ok::<_, &'static str>(HashSet::from([
+                "9TESTADDON01".to_string(),
+                "9OTHERGAME01".to_string(),
+            ]))
+        };
+        assert!(
+            binding
+                .owned_addon("9TESTADDON01", catalog, collection)
+                .await,
+            "owned add-on of this title"
+        );
+        assert!(
+            binding
+                .owned_addon("9testaddon01", catalog, collection)
+                .await,
+            "case does not matter"
+        );
+        assert!(
+            !binding
+                .owned_addon("9TESTADDON02", catalog, collection)
+                .await,
+            "an add-on the account does not own"
+        );
+        assert!(
+            !binding
+                .owned_addon("9OTHERGAME01", catalog, collection)
+                .await,
+            "owned, but another title's add-on"
+        );
+        assert!(
+            !binding
+                .owned_addon("9TESTPARENT0", catalog, collection)
+                .await,
+            "the title is checked by its licence, not here"
+        );
+        assert!(
+            !binding.owned_addon("bad", catalog, collection).await,
+            "not a Store ID"
+        );
+    }
+
+    #[tokio::test]
+    async fn any_failure_leaves_a_licence_only_addon_unowned() {
+        let binding = Entitlement::fixture("9TESTPARENT0");
+        let catalog = |ids: Vec<String>| async move {
+            Ok::<_, &'static str>(
+                ids.iter()
+                    .map(|id| addon_entry(id, "9TESTPARENT0"))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let no_catalog = |_: Vec<String>| async { Err::<Vec<Value>, _>("offline") };
+        let owns_it =
+            || async { Ok::<_, &'static str>(HashSet::from(["9TESTADDON01".to_string()])) };
+        let no_collection = || async { Err::<HashSet<String>, _>("refused") };
+        assert!(
+            !binding
+                .owned_addon("9TESTADDON01", no_catalog, owns_it)
+                .await
+        );
+        assert!(
+            !binding
+                .owned_addon("9TESTADDON01", catalog, no_collection)
+                .await
+        );
+        // A failed fetch is not remembered as an answer.
+        assert!(binding.owned_addon("9TESTADDON01", catalog, owns_it).await);
+    }
     #[tokio::test]
     async fn cached_grant_stays_bound_to_title_and_current_store_credentials() {
         let context = crate::simple_context::tests::context("owner-cache", "player-cache");
@@ -295,6 +503,7 @@ mod tests {
                 granted: Some(Instant::now()),
             })),
             family: Default::default(),
+            owned: Default::default(),
             related: Default::default(),
         };
         assert!(binding.valid("9TESTROLE0ID", &context.client, &owner).await);
@@ -353,6 +562,7 @@ mod tests {
                     granted: Some(now.checked_sub(granted_ago)?),
                 })),
                 family: Default::default(),
+                owned: Default::default(),
                 related: Default::default(),
             })
         };

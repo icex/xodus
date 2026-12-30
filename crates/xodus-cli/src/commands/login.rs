@@ -8,7 +8,7 @@ use xodus::tokens::{PASSPORT_STS, TokenManager};
 
 use crate::webview;
 
-const CLIENT_ID: &str = "000000004424da1f";
+pub(super) const CLIENT_ID: &str = "000000004424da1f";
 const LOGIN_MARKET: &str = "en-US";
 const USER_AUTH_SCOPE: &str = "scope=service::user.auth.xboxlive.com::MBI_SSL&api-version=2.0";
 const STS_SCOPE: &str = "http://Passport.NET/tb";
@@ -104,7 +104,7 @@ impl LoginHandler {
     ) -> Result<ExchangeUserTokenOutcome, Box<dyn std::error::Error>> {
         let client = self.client.clone();
         let device_token = self.device.clone();
-        let client_id = self.client_id.clone();
+        let client_id = &*self.client_id;
         let username = prop.username.clone();
         let inline_ft = prop.sts_inline_flow_token.clone();
         let user_token = LegacyToken {

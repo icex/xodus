@@ -5,6 +5,8 @@ use base64::prelude::*;
 use crate::api::live::utils;
 use crate::models::soap;
 
+const RST2_URL: &str = "https://login.live.com/RST2.srf";
+
 pub struct RSTRequest<'a> {
     pub signed_xml: String,
     pub signature: Option<super::RSTSignature<'a>>,
@@ -16,9 +18,17 @@ impl<'a> RSTRequest<'a> {
         self,
         client: &reqwest::Client,
     ) -> Result<soap::Envelope, super::RSTError> {
+        self.request_at(client, RST2_URL).await
+    }
+
+    async fn request_at(
+        self,
+        client: &reqwest::Client,
+        url: &str,
+    ) -> Result<soap::Envelope, super::RSTError> {
         tracing::trace!("Making RST2.srf request");
         let response = client
-        .post("https://login.live.com/RST2.srf")
+        .post(url)
         .header("User-Agent", "MSAWindows/55 (OS 10.0.26100.0.0 ge_release; IDK 10.0.26100.5074 ge_release; Cfg 16.000.29325.00; Test 0)")
         .header("Content-Type", "application/soap+xml")
         .header("Host", "login.live.com")
@@ -26,8 +36,24 @@ impl<'a> RSTRequest<'a> {
         .send()
         .await?;
 
+        let status = response.status();
+        let retry_after = response
+            .headers()
+            .get("retry-after")
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
         let response_text = response.text().await?;
-        let envelope: soap::Envelope = quick_xml::de::from_str(&response_text)?;
+        let envelope: soap::Envelope = match quick_xml::de::from_str(&response_text) {
+            Ok(envelope) => envelope,
+            // A SOAP fault may come with an error status too, and says more.
+            Err(_) if !status.is_success() => {
+                return Err(super::RSTError::Status {
+                    status: status.as_u16(),
+                    retry_after,
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
 
         verify_and_decrypt_envelope(self.signature, response_text, envelope)
     }
@@ -88,4 +114,84 @@ fn verify_and_decrypt_envelope<'a>(
     }
 
     Ok(envelope)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::live::RSTError;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What a request makes of this answer, from a local server.
+    async fn answered(status: &str, headers: &str, body: &str) -> Result<soap::Envelope, RSTError> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/RST2.srf", listener.local_addr().unwrap());
+        let answer = format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0u8; 4096];
+            let _ = socket.read(&mut request).await;
+            let _ = socket.write_all(answer.as_bytes()).await;
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        RSTRequest {
+            signed_xml: "<fixture/>".into(),
+            signature: None,
+        }
+        .request_at(&client, &url)
+        .await
+    }
+
+    #[tokio::test]
+    async fn an_error_status_without_soap_keeps_its_status_and_retry_after() {
+        let page = "<html><body>Service Unavailable</body></html>";
+        for (line, headers, body, status, retry_after) in [
+            (
+                "429 Too Many Requests",
+                "Retry-After: 40\r\n",
+                "Too Many Requests",
+                429,
+                Some("40"),
+            ),
+            (
+                "503 Service Unavailable",
+                "Retry-After: 9\r\n",
+                page,
+                503,
+                Some("9"),
+            ),
+            ("500 Internal Server Error", "", "", 500, None),
+        ] {
+            match answered(line, headers, body).await {
+                Err(RSTError::Status {
+                    status: got,
+                    retry_after: after,
+                }) => assert_eq!((got, after.as_deref()), (status, retry_after)),
+                other => panic!("{line}: {other:?}"),
+            }
+        }
+        // A good status with the wrong body is not an outage.
+        assert!(matches!(
+            answered("200 OK", "", page).await,
+            Err(RSTError::Deserialization(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_soap_fault_with_an_error_status_is_still_read() {
+        let fault = soap::Envelope::new(
+            soap::Header::new(),
+            soap::Body {
+                body: soap::BodyContent::Fault(soap::base::Fault {}),
+            },
+        );
+        let fault = quick_xml::se::to_string(&fault).unwrap();
+        let envelope = answered("500 Internal Server Error", "", &fault)
+            .await
+            .unwrap();
+        assert!(matches!(envelope.body.body, soap::BodyContent::Fault(_)));
+    }
 }
