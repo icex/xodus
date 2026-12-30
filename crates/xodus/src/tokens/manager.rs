@@ -342,7 +342,7 @@ impl TokenManager {
     }
 
     pub fn save_device_token(&self, address: String, token: Token) -> Result<(), TokenStoreError> {
-        Self::write_token_store(&*self.persistent, keys::DEVICE_TOKENS, address, token)
+        Self::write_token_store(&*self.persistent, keys::DEVICE_TOKENS, [(address, token)])
     }
 
     pub fn get_device_sts_token(&self) -> Result<Token, TokenStoreError> {
@@ -364,15 +364,17 @@ impl TokenManager {
     }
 
     pub fn save_user_token(&self, address: String, token: Token) -> Result<(), TokenStoreError> {
+        self.save_user_tokens([(address, token)])
+    }
+
+    pub fn save_user_tokens(
+        &self,
+        tokens: impl IntoIterator<Item = (String, Token)>,
+    ) -> Result<(), TokenStoreError> {
         if self.expected_user.is_some() {
             self.get_user()?;
         }
-        Self::write_token_store(
-            &*self.persistent,
-            &self.user_key(keys::USER_TOKENS),
-            address,
-            token,
-        )
+        Self::write_token_store(&*self.persistent, &self.user_key(keys::USER_TOKENS), tokens)
     }
 
     pub fn get_user_sts_token(&self) -> Result<Token, TokenStoreError> {
@@ -449,8 +451,7 @@ impl TokenManager {
     fn write_token_store(
         backend: &dyn TokenBackend,
         key: &str,
-        address: String,
-        token: Token,
+        issued: impl IntoIterator<Item = (String, Token)>,
     ) -> Result<(), TokenStoreError> {
         let mut tokens: HashMap<String, Token> = match backend.get(key)? {
             Some(bytes) if !bytes.is_empty() => {
@@ -458,7 +459,7 @@ impl TokenManager {
             }
             _ => HashMap::new(),
         };
-        tokens.insert(address, token);
+        tokens.extend(issued);
         backend.set(key, &serde_json::to_vec(&TokenStore { tokens })?)
     }
 }
