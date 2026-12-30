@@ -3,6 +3,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use xodus::licensing::acquire::AcquireError;
 use xodus::tokens::TokenManager;
 
 pub struct Entitlement {
@@ -60,12 +61,24 @@ struct Check {
     granted: Option<Instant>,
 }
 
-/// How long a verified grant outlives failed checks. The licensing endpoint
-/// cannot tell this service "denied" from "unreachable", and the runtime
-/// treats a false answer as a lost licence -- so without this, a network blip
-/// or going offline ends a game that was licensed a minute earlier. A real
-/// revocation is honoured once the grace has run out.
+/// How long a verified grant outlives checks that failed. The runtime treats
+/// a false answer as a lost licence -- so without this, a network blip or
+/// going offline ends a game that was licensed a minute earlier. An answer
+/// that the account is not entitled ends the grant at once.
 const GRACE: Duration = Duration::from_secs(30 * 60);
+
+/// When the licence was last granted, after another check of it.
+fn last_grant<T>(
+    checked: &Result<Result<T, AcquireError>, tokio::time::error::Elapsed>,
+    before: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    match checked {
+        Ok(Ok(_)) => Some(now),
+        Ok(Err(AcquireError::NotEntitled(_))) => None,
+        Ok(Err(AcquireError::Failed(_))) | Err(_) => before,
+    }
+}
 
 impl Entitlement {
     pub fn from_env() -> Result<Option<Arc<Self>>, String> {
@@ -329,14 +342,11 @@ impl Entitlement {
         .await;
         let signed_in = tokens.get_user().is_ok() && tokens.get_user_sts_token().is_ok();
         let now = Instant::now();
-        let granted = match &checked {
-            Ok(Ok(_)) => Some(now),
-            _ => previous.and_then(|check| check.granted),
-        };
+        let granted = last_grant(&checked, previous.and_then(|check| check.granted), now);
         let valid = signed_in && granted.is_some_and(|at| now.duration_since(at) < GRACE);
         if !matches!(checked, Ok(Ok(_))) {
             let cause = match &checked {
-                Ok(Err(e)) => e.clone(),
+                Ok(Err(e)) => e.to_string(),
                 _ => "timed out".to_string(),
             };
             tracing::warn!(
@@ -368,6 +378,23 @@ fn uuid_valid(s: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed check keeps a grant for a while, a denial does not.
+    #[tokio::test]
+    async fn a_denial_ends_the_grant_and_a_failure_does_not() {
+        let now = Instant::now();
+        let before = Some(now);
+        let timeout = tokio::time::timeout(Duration::ZERO, std::future::pending::<()>())
+            .await
+            .unwrap_err();
+        let failed = Ok(Err::<(), _>(AcquireError::Failed("offline".into())));
+        let denied = Ok(Err::<(), _>(AcquireError::NotEntitled("no".into())));
+        assert_eq!(last_grant(&failed, before, now), before);
+        assert_eq!(last_grant::<()>(&Err(timeout), before, now), before);
+        assert_eq!(last_grant(&denied, before, now), None);
+        assert_eq!(last_grant(&failed, None, now), None);
+        assert_eq!(last_grant(&Ok(Ok(())), None, now), Some(now));
+    }
 
     fn addon_entry(id: &str, parent: &str) -> Value {
         serde_json::json!({
