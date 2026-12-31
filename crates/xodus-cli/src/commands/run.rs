@@ -137,6 +137,25 @@ async fn prepare(_lfiles: &HashMap<String, SegmentFile>) -> (impl AsyncFnOnce(),
     (async || {}, "".to_owned())
 }
 
+/// Add the programs that the package's own table leaves out.
+///
+/// The table lists what is in the encrypted sections. A program in the plain
+/// part of the package is only in its filesystem, and it can be the game itself:
+/// Minecraft for Windows has its executable there.
+fn add_plain_programs(
+    files: &mut HashMap<String, SegmentFile>,
+    plain: HashMap<String, SegmentFile>,
+) {
+    for (name, mut file) in plain {
+        if name.to_ascii_lowercase().ends_with(".exe") {
+            files.entry(name).or_insert_with(|| {
+                file.keep_encrypted = true;
+                file
+            });
+        }
+    }
+}
+
 pub async fn run(
     client: &reqwest::Client,
     tokens: &TokenManager,
@@ -175,10 +194,10 @@ pub async fn run(
         }
     }
 
-    // Classic files
     if lfiles.is_empty() {
+        // Classic files
         let sfiles = xvd
-            .parse_ntfs_segment_metadata(&mut file, !lfiles.is_empty())
+            .parse_ntfs_segment_metadata(&mut file, false)
             .await
             .expect("ok");
         for (n, sfile) in &sfiles {
@@ -187,6 +206,11 @@ pub async fn run(
             }
         }
         lfiles.extend(sfiles);
+    } else {
+        match xvd.parse_ntfs_segment_metadata(&mut file, true).await {
+            Ok(plain) => add_plain_programs(&mut lfiles, plain),
+            Err(err) => eprintln!("could not read the package filesystem: {err}"),
+        }
     }
 
     let license = get_license(
@@ -311,4 +335,39 @@ pub async fn run(
     cleanup().await;
 
     ExitCode::from(status.code().map(|c| c as u8).unwrap_or(0))
+}
+
+#[cfg(test)]
+mod plain_program_tests {
+    use super::*;
+
+    fn file(offset: u64, keep_encrypted: bool) -> SegmentFile {
+        SegmentFile {
+            offset,
+            length: 10,
+            data_hashs: vec![],
+            keep_encrypted,
+        }
+    }
+
+    #[test]
+    fn a_program_that_only_the_filesystem_has_is_mapped_too() {
+        let mut files = HashMap::from([
+            ("data\\a.bin".to_string(), file(1, false)),
+            ("Tool.exe".to_string(), file(2, true)),
+        ]);
+        let plain = HashMap::from([
+            ("Game.exe".to_string(), file(3, false)),
+            ("bin\\Other.EXE".to_string(), file(4, false)),
+            ("Tool.exe".to_string(), file(5, false)),
+            ("logo.png".to_string(), file(6, false)),
+        ]);
+        add_plain_programs(&mut files, plain);
+        assert_eq!(files.len(), 4);
+        assert!(files["Game.exe"].keep_encrypted);
+        assert!(files["bin\\Other.EXE"].keep_encrypted);
+        // The table's own entry stays as it is.
+        assert_eq!(files["Tool.exe"].offset, 2);
+        assert!(!files.contains_key("logo.png"));
+    }
 }

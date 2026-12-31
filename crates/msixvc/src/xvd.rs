@@ -1597,7 +1597,15 @@ impl XvdFile {
 
         for n in 0..page_count {
             progress(min(n * PAGE_SIZE as u64, sfile.length), sfile.length);
-            i.read_exact(&mut page).await?;
+            let expected = min(PAGE_SIZE as u64, sfile.length - n * PAGE_SIZE as u64) as usize;
+            if decrypt_all && crypto.is_none() {
+                // A program from a plain section may be on the disk in whole
+                // pages or at its own length, depending on who installed it.
+                page.fill(0);
+                i.read_exact(&mut page[..expected]).await?;
+            } else {
+                i.read_exact(&mut page).await?;
+            }
             let absolute_page = first_page + n;
             if verify {
                 self.hashes.check(absolute_page, &page)?;
@@ -1916,6 +1924,38 @@ mod tests {
         .unwrap();
         assert_eq!(mounted.len(), expected.len());
         assert_eq!(mounted, expected);
+    }
+
+    /// The same program, installed at its own length and not in whole pages:
+    /// so it is when the package's table leaves it out.
+    #[tokio::test]
+    async fn a_program_installed_at_its_own_length_can_be_mounted() {
+        let package = package();
+        let xvd = parse_verified(&package.bytes).await.unwrap();
+        let (mut file, expected) = sample_file(&package);
+        assert_ne!(expected.len() % PAGE_SIZE, 0);
+        file.keep_encrypted = true;
+
+        let mut mounted = Vec::new();
+        xvd.mount_mem_fd(
+            &mut expected.as_slice(),
+            &mut mounted,
+            &file,
+            [0; 32],
+            |_, _| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mounted, expected);
+
+        // One that is cut short is still refused.
+        let cut = &expected[..expected.len() - 1];
+        let mut out = Vec::new();
+        assert!(
+            xvd.mount_mem_fd(&mut &cut[..], &mut out, &file, [0; 32], |_, _| {})
+                .await
+                .is_err()
+        );
     }
 
     #[test]
