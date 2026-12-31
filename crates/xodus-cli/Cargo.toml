@@ -18,6 +18,7 @@ tao = "0.37.3"
 wry = "0.57.3"
 async-trait = "0.1.92"
 clap = { version = "4.6.9", features = ["derive"] }
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 chrono = { workspace = true }
 jiff = { workspace = true }
@@ -33,11 +34,20 @@ flate2 = "1.1.10"
 tempfile = "3.27.0"
 quick-xml = "0.42.0"
 sha2 = "0.11.1"
+saves-stand-in = { path = "../saves-stand-in", optional = true }
 
 
 [features]
 tokio_console = ["dep:console-subscriber"]
+# For tests only: `saves` then talks to a stand-in server on this computer and
+# to nothing else. Never set it for a build that somebody uses.
+saves-test-server = ["dep:saves-stand-in"]
 
 [dev-dependencies]
 msixvc = { path = "../msixvc", features = ["test-signing"] }
 p256 = { version = "0.14", features = ["ecdsa"] }
+saves-stand-in = { path = "../saves-stand-in" }
+
+[[test]]
+name = "saves_process"
+required-features = ["saves-test-server"]

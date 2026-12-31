@@ -59,3 +59,8 @@ jobs:
         shell: bash
         run: |
           cargo test
+
+      - name: Run the saves commands against a stand-in server
+        shell: bash
+        run: |
+          cargo test -p xodus-cli --features saves-test-server --test saves_build --test saves_process

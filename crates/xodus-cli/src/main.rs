@@ -124,6 +124,13 @@ enum SubCommand {
         #[command(subcommand)]
         action: AchievementsAction,
     },
+    #[command(
+        about = "Read and write a game's saves in Xbox's cloud, for a launcher (experimental)"
+    )]
+    Saves {
+        #[command(subcommand)]
+        action: commands::saves::Action,
+    },
     #[command(about = "Report the available version for an installed MSIXVC package")]
     Update {
         #[arg(help = "ContentId from the installed package header")]
@@ -280,18 +287,26 @@ enum AchievementsAction {
     },
 }
 
-/// The social and achievements commands promise a machine-readable outcome even
-/// for what goes wrong before they start.
-fn social_shape(command: &SubCommand) -> Option<commands::social::Shape> {
+/// Reports that the sign-in cannot even be looked up.
+type NoSignIn = Box<dyn Fn(&str) -> ExitCode>;
+
+/// The social, achievements and saves commands promise a machine-readable
+/// outcome even for what goes wrong before they start.
+fn no_sign_in(command: &SubCommand) -> Option<NoSignIn> {
     use commands::social::Shape;
-    match command {
-        SubCommand::Social { action, .. } => Some(action.shape()),
-        SubCommand::Achievements { action } => Some(match action {
+    let shape = match command {
+        SubCommand::Social { action, .. } => action.shape(),
+        SubCommand::Achievements { action } => match action {
             AchievementsAction::List { json, .. } => Shape::document("achievements", *json),
             AchievementsAction::Watch { json, .. } => Shape::events("achievements", *json),
-        }),
-        _ => None,
-    }
+        },
+        SubCommand::Saves { action } => {
+            let shape = action.shape();
+            return Some(Box::new(move |detail| shape.no_sign_in(detail)));
+        }
+        _ => return None,
+    };
+    Some(Box::new(move |detail| shape.no_sign_in(detail)))
 }
 
 #[derive(Subcommand)]
@@ -384,18 +399,24 @@ async fn main() -> ExitCode {
         };
     }
 
-    let social = social_shape(&args.command);
+    // Before the credential store: a build for tests has nothing to do with it.
+    #[cfg(feature = "saves-test-server")]
+    if let SubCommand::Saves { action } = args.command {
+        return commands::saves::run_with_stand_in(action, args.profile.as_deref()).await;
+    }
+
+    let no_sign_in = no_sign_in(&args.command);
     if let Err(error) = xodus::secrets::init_secrets() {
-        match social {
-            Some(shape) => return shape.no_sign_in(&format!("no credential store: {error}")),
+        match no_sign_in {
+            Some(report) => return report(&format!("no credential store: {error}")),
             None => panic!("Unable to initialize credentials: {error:?}"),
         }
     }
     let profile_root = match xodus::profiles::root() {
         Ok(root) => root,
         Err(e) => {
-            if let Some(shape) = social {
-                return shape.no_sign_in(&format!("account profiles: {e}"));
+            if let Some(report) = no_sign_in {
+                return report(&format!("account profiles: {e}"));
             }
             eprintln!("Account profiles: {e}");
             return ExitCode::FAILURE;
@@ -415,8 +436,8 @@ async fn main() -> ExitCode {
     let tokens = match commands::profiles::manager(&profile_root, profile.as_deref()) {
         Ok(tokens) => tokens,
         Err(e) => {
-            if let Some(shape) = social {
-                return shape.no_sign_in(&format!("account profile: {e}"));
+            if let Some(report) = no_sign_in {
+                return report(&format!("account profile: {e}"));
             }
             eprintln!("Account profile: {e}");
             return ExitCode::FAILURE;
@@ -434,9 +455,9 @@ async fn main() -> ExitCode {
     // force provisioning (network + keychain access) just to run them. This
     // matters in practice: on a session with no usable secret-service
     // keychain, provisioning fails outright, which previously meant even
-    // these fully offline commands were unusable. The social and achievements
-    // commands do it themselves, once they know there is a signed-in user, so
-    // that a failure is reported in their own protocol.
+    // these fully offline commands were unusable. The social, achievements and
+    // saves commands do it themselves, once they know there is a signed-in
+    // user, so that a failure is reported in their own protocol.
     let needs_device_credentials = !matches!(
         args.command,
         SubCommand::Clep { .. }
@@ -444,6 +465,7 @@ async fn main() -> ExitCode {
             | SubCommand::Logout { .. }
             | SubCommand::Social { .. }
             | SubCommand::Achievements { .. }
+            | SubCommand::Saves { .. }
     );
     if needs_device_credentials {
         if let Err(error) = xodus::tokens::device::ensure_device_credentials(&client, &tokens).await
@@ -600,6 +622,10 @@ async fn main() -> ExitCode {
                 language,
             } => commands::achievements::watch(&tokens, json, title_id, interval, language).await,
         },
+        #[cfg(not(feature = "saves-test-server"))]
+        SubCommand::Saves { action } => commands::saves::run(&tokens, &profile_root, action).await,
+        #[cfg(feature = "saves-test-server")]
+        SubCommand::Saves { .. } => unreachable!(),
         SubCommand::Update { content_id, json } => {
             match package::get_packages(&client, &tokens, content_id.clone()).await {
                 Ok(package) => match package::available_version(&package) {
