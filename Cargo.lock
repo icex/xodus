@@ -4976,6 +4976,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "saves-stand-in"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "flate2",
+ "p256",
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7040,6 +7053,8 @@ dependencies = [
  "quick-xml 0.42.0",
  "reqwest",
  "rustix",
+ "saves-stand-in",
+ "serde",
  "serde_json",
  "sha2 0.11.1",
  "tao",

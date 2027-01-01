@@ -28,8 +28,8 @@ fn claims_wanted() -> bool {
     !std::env::var("XODUS_DEVICE_TOKEN").is_ok_and(|v| v == "0")
 }
 
-/// Which step of [`authenticate_user`] or [`crate::auth::authenticate_sisu`]
-/// failed, so a caller can tell an expired sign-in from a dead network. The
+/// Which step of [`authenticate_user`], [`crate::auth::authenticate_sisu`] or
+/// [`crate::auth::authenticate_win32`] failed, so a caller can tell an expired sign-in from a dead network. The
 /// messages carry no token.
 #[derive(Debug, thiserror::Error)]
 pub enum UserAuthError {
@@ -45,6 +45,10 @@ pub enum UserAuthError {
     UnexpectedMsa(&'static str),
     #[error("Xbox user authentication failed: {0}")]
     User(#[source] reqwest::Error),
+    #[error("Xbox device authentication failed: {0}")]
+    Device(#[source] reqwest::Error),
+    #[error("{0}")]
+    Title(String),
     #[error("XSTS authorize failed for {relying_party}: {error}")]
     Xsts {
         relying_party: String,

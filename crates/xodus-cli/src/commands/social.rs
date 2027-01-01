@@ -76,7 +76,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// A one-shot command, sign-in and every page included, ends within this.
 pub const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 /// The long period of the services' rate limits, for a 429 that names none.
-const THROTTLE_FALLBACK: u64 = 300;
+pub(super) const THROTTLE_FALLBACK: u64 = 300;
 /// A sign-in that is kept is not used in its last minutes, in seconds.
 const RENEW_BEFORE: i64 = 5 * 60;
 /// A connection that was idle for longer is not worth a try.
@@ -125,7 +125,11 @@ impl Failure {
 
     /// A failed step of the sign-in chain. `client_error` is what a 4xx means
     /// at that step.
-    fn sign_in_step(what: &str, error: reqwest::Error, client_error: &'static str) -> Self {
+    pub(super) fn sign_in_step(
+        what: &str,
+        error: reqwest::Error,
+        client_error: &'static str,
+    ) -> Self {
         let Some(status) = error.status() else {
             return Self::transport(what, error);
         };
@@ -195,6 +199,9 @@ impl From<UserAuthError> for Failure {
             UserAuthError::User(e) => {
                 Self::sign_in_step("Xbox user authentication", e, SIGN_IN_EXPIRED)
             }
+            UserAuthError::Device(e) => {
+                Self::sign_in_step("Xbox device authentication", e, SIGN_IN_FAILED)
+            }
             // The user token was accepted a moment ago, so this is about the
             // account: no Xbox profile, a child account, a missing consent.
             UserAuthError::Xsts { error, .. } => {
@@ -219,6 +226,7 @@ impl From<UserAuthError> for Failure {
             error @ (UserAuthError::Store(_)
             | UserAuthError::Exchange(_)
             | UserAuthError::UnexpectedMsa(_)
+            | UserAuthError::Title(_)
             | UserAuthError::Sisu(_)) => Self::new(SIGN_IN_FAILED, error.to_string()),
         }
     }
@@ -339,7 +347,10 @@ pub trait SessionProvider: Send {
 /// Sign in, and if Microsoft rejects the shared device token, renew that and
 /// try once more. It can be rejected before its recorded expiry, and nothing
 /// else on this path would renew it.
-async fn with_device_renewal<T, A, AF, R, RF>(authenticate: A, renew: R) -> Result<T, Failure>
+pub(super) async fn with_device_renewal<T, A, AF, R, RF>(
+    authenticate: A,
+    renew: R,
+) -> Result<T, Failure>
 where
     A: Fn() -> AF,
     AF: Future<Output = Result<T, UserAuthError>>,
@@ -993,7 +1004,7 @@ fn refusal(
 }
 
 /// The number a service gives its reason in: `code`, as a number or as text.
-fn service_code(body: &str) -> Option<u64> {
+pub(super) fn service_code(body: &str) -> Option<u64> {
     let answer: Value = serde_json::from_str(body).ok()?;
     match &answer["code"] {
         Value::String(code) => code.parse().ok(),

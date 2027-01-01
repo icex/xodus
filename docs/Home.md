@@ -7,3 +7,4 @@ Knowledge dump and design documentation
 - [Xodus Documentation](./xodus/xodus.md)
 - [Xbox Services API traces](./xbox/xbox.md)
 - [MSIXVC Format](./msixvc/msixvc.md)
+- [Saves in Xbox's cloud, for launchers](./saves.md)

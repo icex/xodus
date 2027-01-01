@@ -8,8 +8,9 @@ use xodus::tokens::{TokenManager, store::TokenStoreError};
 /// `achievements-v1` is `achievements list` and `achievements watch`, and
 /// `social-v2` covers friends and chat reads. `send-message-v1` adds native
 /// one-to-one text sends, `social-search-v1` is `social search`,
-/// `add-friend-v1` is `social add-friend`, and `chat-session-v1` is
-/// `social chat-session`.
+/// `add-friend-v1` is `social add-friend`, `chat-session-v1` is
+/// `social chat-session`, and `cloud-saves-v1` is `saves list`, `saves fetch`
+/// and `saves push`.
 pub const CAPABILITIES: &[&str] = &[
     "store-player-accounts",
     "presence-v1",
@@ -19,6 +20,7 @@ pub const CAPABILITIES: &[&str] = &[
     "social-search-v1",
     "add-friend-v1",
     "chat-session-v1",
+    "cloud-saves-v1",
 ];
 
 pub fn manager(root: &Path, id: Option<&str>) -> Result<TokenManager, TokenStoreError> {

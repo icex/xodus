@@ -15,6 +15,7 @@ pub mod presence;
 pub mod profiles;
 #[cfg(unix)]
 pub mod run;
+pub mod saves;
 pub mod social;
 pub mod social_v2;
 pub mod splicense;

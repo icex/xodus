@@ -1,4 +1,6 @@
 
+`xodus-cli saves` uses this service, see [saves](../saves.md).
+
 ### Endpoint
 `titlestorage.xboxlive.com/connectedstorage/users/xuid(<XUID>)/scids/<SCID>`
 
@@ -32,7 +34,7 @@ DELETE /lock?newSavesUploaded=false
 
 Response:
 ```
-{ "ownerChangedId":<GUID>, "quotaBytes":<Quota> }
+{ "ownerChangeId":<GUID>, "quotaBytes":<Quota> }
 ```
 
 ### Container index
@@ -167,7 +169,8 @@ Equal to `<package name>_<version>_<architecture>__<publisher id>`
 Equal to `<package name>_<publisher id>`
 
 #### Publisher ID
-The first four bytes of the sha256 of the LE UTF-16 encoded publisher name, written in Crockford's base 32.
+The first eight bytes of the sha256 of the LE UTF-16 encoded publisher name, written in Crockford's base 32.
+They are 64 bits; with a zero bit at the end they make 13 digits. `CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US` gives `8wekyb3d8bbwe`.
 
 Example: (https://discord.com/channels/1123890623586504714/1123953698440220672/1532205122430570537)
 

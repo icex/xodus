@@ -227,27 +227,37 @@ pub async fn win32_identity_for(
     manager: &TokenManager,
     title_id: i64,
 ) -> Result<SisuIdentity, String> {
+    authenticate_win32(client, manager, title_id)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// [`win32_identity_for`], for a caller that has to know what failed.
+pub async fn authenticate_win32(
+    client: &Client,
+    manager: &TokenManager,
+    title_id: i64,
+) -> Result<SisuIdentity, UserAuthError> {
     use crate::api::xbox::{
         RequestSigner, authenticate_xbox_device, authenticate_xbox_title_win,
         authenticate_xbox_user,
     };
 
     if !(1..=u32::MAX as i64).contains(&title_id) {
-        return Err(
-            "Windows title authentication requires a TitleId in 1..=4294967295".to_string(),
-        );
+        return Err(UserAuthError::UnexpectedMsa(
+            "Windows title authentication requires a TitleId in 1..=4294967295",
+        ));
     }
-    let Token::Legacy(user_sts) = manager
-        .get_user_sts_token()
-        .map_err(|e| format!("could not load the signed-in user's STS token: {e}"))?
-    else {
-        return Err("Windows title authentication requires a legacy user STS token".to_string());
+    let Token::Legacy(user_sts) = manager.get_user_sts_token()? else {
+        return Err(UserAuthError::UnexpectedMsa(
+            "Windows title authentication requires a legacy user STS token",
+        ));
     };
-    let Token::Legacy(device_sts) = manager
-        .get_device_sts_token()
-        .map_err(|e| format!("could not load the device STS token: {e}"))?
-    else {
-        return Err("Windows title authentication requires a legacy device STS token".to_string());
+    // A missing device token is not a missing sign-in, so not `Store`.
+    let Ok(Token::Legacy(device_sts)) = manager.get_device_sts_token() else {
+        return Err(UserAuthError::UnexpectedMsa(
+            "Windows title authentication requires a legacy device STS token",
+        ));
     };
 
     let outcome = crate::api::live::exchange_user_token(
@@ -263,40 +273,44 @@ pub async fn win32_identity_for(
             Some(soap::PolicyReference::mbi_ssl()),
         )],
     )
-    .await
-    .map_err(|e| format!("MSA user token exchange failed: {e}"))?;
+    .await?;
 
     let user_ticket: Token = match outcome {
-        ExchangeUserTokenOutcome::Fault(_) => return Err("MSA returned a fault".to_string()),
+        ExchangeUserTokenOutcome::Fault(pp) => {
+            return Err(UserAuthError::Fault {
+                status: crate::api::live::fault_status(pp),
+            });
+        }
         ExchangeUserTokenOutcome::Issued(
             soap::BodyContent::RequestSecurityTokenResponseCollection(mut collection),
         ) => {
             if collection.security_tokens.is_empty() {
-                return Err("MSA returned no tokens".to_string());
+                return Err(UserAuthError::UnexpectedMsa("MSA returned no tokens"));
             }
             collection.security_tokens.remove(0).into()
         }
         ExchangeUserTokenOutcome::Issued(soap::BodyContent::RequestSecurityTokenResponse(t)) => {
             (*t).into()
         }
-        _ => return Err("unexpected MSA response".to_string()),
+        _ => return Err(UserAuthError::UnexpectedMsa("unexpected MSA response")),
     };
     let Token::Compact(user_ticket) = user_ticket else {
-        return Err("unsupported MSA token form".to_string());
+        return Err(UserAuthError::UnexpectedMsa("unsupported MSA token form"));
     };
 
     let signer = RequestSigner::generate();
-    let key_pkcs8 = signer
-        .to_pkcs8()
-        .ok_or_else(|| "could not export the Windows signing key".to_string())?;
+    let key_pkcs8 = signer.to_pkcs8().ok_or(UserAuthError::UnexpectedMsa(
+        "could not export the Windows signing key",
+    ))?;
     let user = authenticate_xbox_user(client, user_ticket, Some(&signer))
         .await
-        .map_err(|e| format!("Xbox user authentication failed: {e}"))?;
+        .map_err(UserAuthError::User)?;
     let device = authenticate_xbox_device(client, &signer)
         .await
-        .map_err(|e| format!("Xbox device authentication failed: {e}"))?;
-    let title =
-        authenticate_xbox_title_win(client, device.token.clone(), title_id, &signer).await?;
+        .map_err(UserAuthError::Device)?;
+    let title = authenticate_xbox_title_win(client, device.token.clone(), title_id, &signer)
+        .await
+        .map_err(UserAuthError::Title)?;
 
     Ok(SisuIdentity {
         key_pkcs8,
